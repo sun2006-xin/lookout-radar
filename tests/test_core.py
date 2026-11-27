@@ -4185,6 +4185,113 @@ def test_ppi_persistence_trails_and_stc() -> None:
     ok("Task 8: PPI 物理余晖/True-Relative尾迹/防区起批/载体稳态 + 物理 STC/FTC 链路反馈")
 
 
+def test_sil_external_hardware_closed_loop() -> None:
+    """Task 9: 全链路 SIL 闭环考核门禁（runtime.py 扩展 + eval_sil.py 真端口闭环对比）。"""
+    import radarscope.drivers  # noqa: F401
+    from radarscope.core.calibration import CarrierPose, SweepCalib
+    from radarscope.core.driver import RadarDriver, _REGISTRY, register
+    from radarscope.core.runtime import RadarEngineRuntime
+    from tools.eval_sil import run_sil_benchmark
+
+    # 1. 架构硬约束：radarscope/core/runtime.py 严格零 PyQt5 导入依赖
+    import ast
+    root = Path(__file__).resolve().parents[1]
+    runtime_src = (root / "radarscope" / "core" / "runtime.py").read_text(encoding="utf-8")
+    tree = ast.parse(runtime_src)
+    qt_imports = [
+        node for node in ast.walk(tree)
+        if (isinstance(node, ast.Import) and any(a.name.startswith("PyQt5") for a in node.names))
+        or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("PyQt5"))
+    ]
+    assert not qt_imports, f"core/runtime.py 严禁导入 PyQt5: {qt_imports}"
+
+    # 2. RadarEngineRuntime 扩展参数：SweepCalib + CarrierPose 自动跟踪 + gain/stc/ftc + good/bad_frames 快照
+    class _RuntimePoseStubDriver(RadarDriver):
+        id = "_sil_pose_stub"
+        label = "SIL Pose Stub"
+
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def capabilities(self) -> Capabilities:
+            return Capabilities(
+                name="PoseStub", form="sector", has_scan=True, has_azimuth=True,
+                has_targets=True, range_min=0.5, range_max=50.0, az_fov=120.0,
+            )
+
+        def open(self, **kwargs) -> None:
+            self._idx = 0
+
+        def read(self) -> RadarFrame | None:
+            self._idx += 1
+            r_ax = np.linspace(0.5, 50.0, 32, dtype=np.float32)
+            az_ax = np.radians(np.linspace(-60.0, 60.0, 12, dtype=np.float32))
+            sc = np.full((12, 32), 0.2, dtype=np.float32)
+            sc[:, :4] = 0.8
+            meta = {"good_frames": self._idx, "bad_frames": 1, "sweep_dir": -1}
+            if self._idx == 1:
+                meta["carrier_pose"] = {"ts_ms": 1000, "x": 10.0, "y": 5.0, "yaw_deg": 0.0, "vx": 0.0, "vy": 0.0}
+            return RadarFrame(
+                timestamp=float(self._idx) * 0.1,
+                scan=sc,
+                az_axis=az_ax,
+                r_axis=r_ax,
+                targets=[Target(x=0.0, y=4.0, snr=0.9)],
+                meta=meta,
+            )
+
+        def close(self) -> None:
+            pass
+
+    register(_RuntimePoseStubDriver)
+    rt = RadarEngineRuntime(
+        driver_id="_sil_pose_stub",
+        sweep_calib=SweepCalib(forward_offset_deg=0.0, reverse_offset_deg=3.0),
+        world_frame=True,
+        gain=2.0,
+        stc=0.5,
+        ftc=0.1,
+    )
+    rt.open()
+    try:
+        f1 = rt.step()
+        f2 = rt.step()
+        assert f1 is not None and f2 is not None
+        assert isinstance(rt.latest_pose, CarrierPose)
+        assert abs(rt.latest_pose.x - 10.0) < 1e-6 and abs(rt.latest_pose.y - 5.0) < 1e-6
+        assert f2.meta.get("_video_conditioned") is True, "gain/stc/ftc 必须透传至 pipeline.normalize"
+        assert f2.meta.get("_calib_pose_applied", {}).get("world") is True, "第 2 帧应沿用 latest_pose 完成 world_frame 变换"
+        assert abs(f2.targets[0].x - (10.0 + 4.0 * np.sin(np.radians(3.0)))) < 0.05
+        snap = rt.snapshot()
+        assert snap["frames"] == 2 and snap["good_frames"] == 2 and snap["bad_frames"] == 1
+        assert rt.good_frames == 2 and rt.bad_frames == 1
+        assert "tracks" in snap and "alarms" in snap
+    finally:
+        rt.close()
+        _REGISTRY.pop("_sil_pose_stub", None)
+
+    # 3. ti_mmwave 真 TCP Socket 闭环考核
+    res_ti = run_sil_benchmark(protocol="ti_mmwave", duration_s=1.2, rate_hz=20.0)
+    assert res_ti["protocol"] == "ti_mmwave"
+    assert res_ti["frames"] >= 8, f"ti_mmwave 帧数不足: {res_ti}"
+    assert res_ti["good_frames"] >= 8, f"ti_mmwave 好帧不足: {res_ti}"
+    assert res_ti["bad_frames"] == 0, f"ti_mmwave 不应产生错帧: {res_ti}"
+    assert res_ti["mean_ospa"] < 2.5, f"ti_mmwave OSPA 超标: {res_ti}"
+
+    # 4. mcu_servo 真 TCP Socket + backlash_deg=3.0 回差补偿闭环考核
+    res_servo = run_sil_benchmark(protocol="mcu_servo", duration_s=1.2, backlash_deg=3.0, rate_hz=20.0)
+    assert res_servo["protocol"] == "mcu_servo"
+    assert res_servo["frames"] >= 8, f"mcu_servo 帧数不足: {res_servo}"
+    assert res_servo["bad_frames"] == 0, f"mcu_servo 不应产生错帧: {res_servo}"
+    assert res_servo["mean_ospa"] < 2.0, f"mcu_servo OSPA 超标: {res_servo}"
+
+    # 5. mcu_car 移动载体自速补偿闭环校验
+    res_car = run_sil_benchmark(protocol="mcu_car", duration_s=1.2, backlash_deg=3.0, car_speed=1.0, rate_hz=20.0)
+    assert res_car["frames"] >= 8 and res_car["bad_frames"] == 0 and res_car["mean_ospa"] < 2.0, res_car
+
+    ok("Task 9: 全链路 SIL 闭环考核门禁（runtime 标定/位姿/调理 + ti_mmwave/mcu_servo/mcu_car OSPA 验证）")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -4214,7 +4321,8 @@ def main() -> int:
                test_servo_backlash_and_mobile_car_stabilization,
                test_link_console_widget,
                test_bscope_and_engineering_ascope,
-               test_ppi_persistence_trails_and_stc):
+               test_ppi_persistence_trails_and_stc,
+               test_sil_external_hardware_closed_loop):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

@@ -14,6 +14,7 @@ from typing import Callable
 
 from . import cpa, pipeline
 from .alarm import AlarmEngine, DEFAULT_RULES
+from .calibration import CarrierPose, SweepCalib
 from .driver import RadarDriver, get_driver
 from .forwarder import Forwarder
 from .model import Capabilities, RadarFrame, Target
@@ -37,11 +38,22 @@ class RadarEngineRuntime:
         thresh: float = 0.30,
         filter_mode: str = "kalman3d",
         assoc_mode: str = "gnn",
+        sweep_calib: SweepCalib | None = None,
+        world_frame: bool = False,
+        gain: float = 1.0,
+        stc: float = 0.0,
+        ftc: float = 0.0,
     ) -> None:
         self.driver_id = driver_id
         self.endpoint = endpoint
         self.cfar_mode = cfar_mode
         self.thresh = float(thresh)
+        self.sweep_calib = sweep_calib
+        self.world_frame = bool(world_frame)
+        self.gain = float(gain)
+        self.stc = float(stc)
+        self.ftc = float(ftc)
+        self.latest_pose: CarrierPose | None = None
         self.driver: RadarDriver = get_driver(driver_id)()
         self.caps: Capabilities = Capabilities()
         self.tracker = Tracker(filter_mode=filter_mode, assoc_mode=assoc_mode)
@@ -58,9 +70,17 @@ class RadarEngineRuntime:
         self._thread: threading.Thread | None = None
         self._last_ts = 0.0
         self.frames = 0
+        self.good_frames = 0
+        self.bad_frames = 0
         self.errors = 0
         self.last_error = ""
-        self._latest_snapshot: dict = {"frames": 0, "tracks": [], "alarms": []}
+        self._latest_snapshot: dict = {
+            "frames": 0,
+            "good_frames": 0,
+            "bad_frames": 0,
+            "tracks": [],
+            "alarms": [],
+        }
 
     def open(self) -> Capabilities:
         kw = {"endpoint": self.endpoint} if self.endpoint else {}
@@ -75,7 +95,25 @@ class RadarEngineRuntime:
         raw = self.driver.read()
         if raw is None:
             return None
-        f = pipeline.normalize(raw, self.caps, threshold=self.thresh, cfar_mode=self.cfar_mode)
+        meta = raw.meta if isinstance(raw.meta, dict) else {}
+        raw_pose = meta.get("carrier_pose")
+        if isinstance(raw_pose, CarrierPose):
+            self.latest_pose = raw_pose
+        elif isinstance(raw_pose, dict):
+            self.latest_pose = CarrierPose.from_dict(raw_pose)
+
+        f = pipeline.normalize(
+            raw,
+            self.caps,
+            threshold=self.thresh,
+            cfar_mode=self.cfar_mode,
+            calib=self.sweep_calib,
+            pose=self.latest_pose,
+            world_frame=self.world_frame,
+            gain=self.gain,
+            stc=self.stc,
+            ftc=self.ftc,
+        )
         if self.clutter_map.enabled and f.has_scan:
             f = self.clutter_map.apply(f)
             if self.clutter_map.frames >= self.clutter_map.warmup:
@@ -102,9 +140,31 @@ class RadarEngineRuntime:
 
         cpa_res = cpa.evaluate(tracks, 0.0, 0.0)
         self.frames += 1
+        if "good_frames" in meta:
+            self.good_frames = int(meta["good_frames"])
+        elif "good" in meta:
+            self.good_frames = int(meta["good"])
+        elif hasattr(self.driver, "_good"):
+            self.good_frames = int(getattr(self.driver, "_good") or 0)
+        else:
+            self.good_frames = self.frames
+
+        if "bad_frames" in meta:
+            self.bad_frames = int(meta["bad_frames"])
+        elif "bad" in meta:
+            self.bad_frames = int(meta["bad"])
+        elif hasattr(self.driver, "_bad"):
+            self.bad_frames = int(getattr(self.driver, "_bad") or 0)
+        else:
+            dec = getattr(self.driver, "_dec", None)
+            if dec is not None and hasattr(dec, "resync_count"):
+                self.bad_frames = int(dec.resync_count)
+
         with self._lock:
             self._latest_snapshot = {
                 "frames": self.frames,
+                "good_frames": self.good_frames,
+                "bad_frames": self.bad_frames,
                 "ts": time.time(),
                 "driver": self.driver_id,
                 "range_max": self.caps.range_max,
