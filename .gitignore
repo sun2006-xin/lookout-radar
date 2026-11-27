@@ -40,3 +40,5 @@ _t.py
 _v.py
 _w.py
 _*.png
+.worktrees/
+.superpowers/
