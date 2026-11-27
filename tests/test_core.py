@@ -2962,6 +2962,23 @@ def test_complex_icd_resync_fixtures() -> None:
     assert ti_bin.stat().st_size < 20 * 1024, f"ti_tlv_1020_sample.bin 超出 20KB：{ti_bin.stat().st_size}"
     raw_ti = ti_bin.read_bytes()
     assert raw_ti.startswith(b"\x02\x01\x99\xff"), "ti_tlv_1020_sample.bin 应以前置半个假魔数碎片开头"
+    ti_magic = b"\x02\x01\x04\x03\x06\x05\x08\x07"
+    ti_off = 4
+    seen_tlvs: set[int] = set()
+    for pkt_idx in range(3):
+        assert raw_ti[ti_off: ti_off + 8] == ti_magic, f"第 {pkt_idx + 1} 帧缺少 TI Magic"
+        total_len, num_tlvs = struct.unpack_from("<I", raw_ti, ti_off + 12)[0], struct.unpack_from("<I", raw_ti, ti_off + 32)[0]
+        assert ti_off + total_len <= len(raw_ti), f"第 {pkt_idx + 1} 帧长度越界"
+        tlv_off = ti_off + 40
+        for _ in range(num_tlvs):
+            tlv_type, tlv_len = struct.unpack_from("<2I", raw_ti, tlv_off)
+            seen_tlvs.add(tlv_type)
+            tlv_off += 8 + tlv_len
+        assert tlv_off == ti_off + total_len, f"第 {pkt_idx + 1} 帧 TLV 总长不匹配"
+        ti_off += total_len
+    assert {1, 7, 1010, 1020, 2}.issubset(seen_tlvs), f"夹具缺少预期 TLV 类型：{seen_tlvs}"
+    trailing = raw_ti[ti_off:]
+    assert 0 < len(trailing) < 40 and trailing.startswith(ti_magic), f"尾部应为截断半帧：{len(trailing)}B"
     st_ti = cap.verify_capture(
         ti_bin,
         driver="ti_mmwave",
@@ -2994,8 +3011,8 @@ def test_complex_icd_resync_fixtures() -> None:
     for off in range(0, len(raw_mcu), 11):
         frames.extend(dec.feed(raw_mcu[off: off + 11]))
 
-    assert dec.resync_count >= 1, f"应触发重同步 resync_count>=1，实际 {dec.resync_count}"
-    assert len(frames) >= 6, f"应解出全部合法 MCU 帧（>=6），实际 {len(frames)}"
+    assert dec.resync_count >= 2, f"应跳过前置噪声与超长假帧头触发 resync_count>=2，实际 {dec.resync_count}"
+    assert len(frames) == 9, f"应解出全部 9 帧合法 MCU 帧无一遗漏，实际 {len(frames)}"
 
     msg_types: list[int] = []
     polar_dirs: set[int] = set()
