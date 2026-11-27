@@ -46,6 +46,8 @@
     "min_frames": 3,
     "min_peak": 0.5,
     "min_targets": 2,
-    "min_bad": 1
+    "min_bad": 1,
+    "require_scan": true,
+    "require_3d": true
   }
 ]

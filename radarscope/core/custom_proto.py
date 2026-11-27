@@ -7,11 +7,13 @@
 """
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
+import string
 import struct
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import pipeline
@@ -23,13 +25,14 @@ from .transport import endpoint_of, open_transport
 # NMEA 0183 距离/速度单位换算到米制（m / m/s）
 _NM_TO_M = 1852.0
 _KN_TO_MS = 1852.0 / 3600.0
+_BINARY_MODES = ("binary_fixed", "binary_point", "binary_polar", "binary_mcu_polar")
 
 
 @dataclass(slots=True)
 class CustomProtocolSpec:
     id: str
     label: str
-    mode: str = "csv_xy"            # nmea_ttm | csv_xy | csv_polar | json_lines | binary_fixed | binary_point | binary_polar
+    mode: str = "csv_xy"            # nmea_ttm | csv_xy | csv_polar | json_lines | binary_fixed | binary_point | binary_polar | binary_mcu_polar
     form: str = "sector"            # point | sector | omni | tracking
     vendor: str = "通用协议"
     range_min: float = 0.2
@@ -55,6 +58,7 @@ class CustomProtocolSpec:
     struct_fmt: str = "hhh"         # 例：hh -> (x,y); hhh -> (x,y,snr); ffff -> (x,y,vx,vy)
     checksum: str = "none"          # none | sum8 | xor8 | crc16_modbus
     multi_target: bool = False      # True 时按步长循环解包同一帧内多目标
+    tx_templates: list[str] = field(default_factory=list)
     transports: tuple[str, ...] = ("serial", "tcp", "udp", "file")
     notes: str = ""
 
@@ -68,6 +72,9 @@ class CustomProtocolSpec:
         valid = {k: raw[k] for k in cls.__dataclass_fields__ if k in raw}
         if "transports" in valid and isinstance(valid["transports"], list):
             valid["transports"] = tuple(str(t) for t in valid["transports"])
+        if "tx_templates" in valid:
+            raw_tx = valid["tx_templates"]
+            valid["tx_templates"] = [str(t) for t in raw_tx] if isinstance(raw_tx, (list, tuple)) else []
         spec = cls(**valid)
         spec.id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spec.id).strip("_") or "custom_proto"
         return spec
@@ -232,6 +239,57 @@ def builtin_presets() -> list[CustomProtocolSpec]:
             scale=0.01,
             angle_scale=0.1,
             notes="10字节帧：AA 56 + uint16(dist_cm) + int16(az_0.1deg) + uint16(snr) + 0D 0A",
+        ),
+        CustomProtocolSpec(
+            id="mcu_servo",
+            label="通用 MCU · AA55 舵机极坐标扫掠 (mcu_servo)",
+            mode="binary_mcu_polar",
+            form="sector",
+            vendor="通用 MCU",
+            range_min=0.2,
+            range_max=20.0,
+            az_fov=180.0,
+            baud_rate=115200,
+            header_hex="AA 55",
+            tail_hex="",
+            frame_len=0,
+            endian="<",
+            payload_offset=4,
+            checksum="crc16_modbus",
+            tx_templates=[
+                "SET GAIN {gain}",
+                "SET STC {stc}",
+                "SET FTC {ftc}",
+                "SET RANGE {range}",
+                "SET RATE {rate}",
+                "PAUSE",
+                "RESUME",
+            ],
+            notes="AA 55 + payload_len(u16) + msg_type(0x01极坐标扫掠/0x02位姿) + CRC16-Modbus",
+        ),
+        CustomProtocolSpec(
+            id="mcu_car",
+            label="通用 MCU · AA55 小车位姿遥测 (mcu_car)",
+            mode="binary_mcu_polar",
+            form="omni",
+            vendor="通用 MCU",
+            range_min=0.2,
+            range_max=20.0,
+            az_fov=360.0,
+            baud_rate=115200,
+            header_hex="AA 55",
+            tail_hex="",
+            frame_len=0,
+            endian="<",
+            payload_offset=4,
+            checksum="crc16_modbus",
+            tx_templates=[
+                "SET GAIN {gain}",
+                "SET RATE {rate}",
+                "PAUSE",
+                "RESUME",
+            ],
+            notes="AA 55 + payload_len(u16) + msg_type(0x02小车位姿/0x01极坐标) + CRC16-Modbus",
         ),
     ]
 
@@ -476,8 +534,72 @@ def _unpack_one_record(spec: CustomProtocolSpec, vals: tuple) -> Target | None:
     return _finite_target(x, y, vx, vy, snr)
 
 
+def parse_mcu_polar_packet(pkt: bytes) -> tuple[list[Target], dict, bool]:
+    """解析通用 MCU `AA 55` 变长二进制帧（msg_type=0x01 极坐标扫掠 / 0x02 位姿 + CRC16-Modbus）。
+
+    返回 (targets, extra_meta, ok)。CRC 或长度校验失败时返回 ([], {}, False)。
+    """
+    if len(pkt) < 7 or pkt[:2] != b"\xaa\x55":
+        return [], {}, False
+    payload_len = struct.unpack_from("<H", pkt, 2)[0]
+    if payload_len < 3 or 4 + payload_len != len(pkt):
+        return [], {}, False
+    want_crc = struct.unpack_from("<H", pkt, len(pkt) - 2)[0]
+    if _crc16_modbus(pkt[:-2]) != want_crc:
+        return [], {}, False
+
+    msg_type = pkt[4]
+    body = pkt[5:-2]
+    if msg_type == 0x01:
+        if len(body) < 10:
+            return [], {}, False
+        ts_ms, az_cdeg, direction, count = struct.unpack_from("<IibB", body, 0)
+        if len(body) < 10 + count * 5:
+            return [], {}, False
+        az_deg = az_cdeg / 100.0
+        az_rad = math.radians(az_deg)
+        sin_az, cos_az = math.sin(az_rad), math.cos(az_rad)
+        targets: list[Target] = []
+        for idx in range(count):
+            rng, snr_u8 = struct.unpack_from("<fB", body, 10 + idx * 5)
+            if not math.isfinite(rng) or rng <= 0.0:
+                continue
+            snr = max(0.1, min(1.0, float(snr_u8) / 255.0))
+            t = _finite_target(rng * sin_az, rng * cos_az, snr=snr)
+            if t is not None:
+                targets.append(t)
+        return targets, {
+            "sweep_dir": int(direction),
+            "mcu_ts_ms": int(ts_ms),
+            "mcu_az_deg": float(az_deg),
+        }, True
+
+    if msg_type == 0x02:
+        if len(body) < 24:
+            return [], {}, False
+        ts_ms, x, y, yaw_deg, vx, vy = struct.unpack_from("<I5f", body, 0)
+        if not all(math.isfinite(v) for v in (x, y, yaw_deg, vx, vy)):
+            return [], {}, False
+        return [], {
+            "mcu_ts_ms": int(ts_ms),
+            "carrier_pose": {
+                "ts_ms": int(ts_ms),
+                "x": float(x),
+                "y": float(y),
+                "yaw_deg": float(yaw_deg),
+                "vx": float(vx),
+                "vy": float(vy),
+            },
+        }, True
+
+    return [], {"mcu_msg_type": int(msg_type)}, True
+
+
 def parse_custom_binary(spec: CustomProtocolSpec, pkt: bytes) -> list[Target]:
-    """按声明式结构体格式解析二进制报文（支持单目标与 multi_target 多目标循环解包及校验和）。"""
+    """按声明式结构体格式解析二进制报文（支持单目标、multi_target 与 binary_mcu_polar）。"""
+    if spec.mode == "binary_mcu_polar":
+        tgts, _, ok = parse_mcu_polar_packet(pkt)
+        return tgts if ok else []
     ok_csum, data_end = _verify_binary_checksum(spec, pkt)
     if not ok_csum:
         return []
@@ -512,7 +634,7 @@ def _make_decoder(spec: CustomProtocolSpec) -> StreamDecoder:
 
 def preview_sample(spec: CustomProtocolSpec, sample_text: str) -> list[Target]:
     """UI 向导调测用：把一段文本行或十六进制字节样本送入规则解析。"""
-    if spec.mode in ("binary_fixed", "binary_point", "binary_polar"):
+    if spec.mode in _BINARY_MODES:
         raw = parse_hex_bytes(sample_text)
         dec = _make_decoder(spec)
         out: list[Target] = []
@@ -548,124 +670,224 @@ def save_custom_specs(path: Path, specs: list[CustomProtocolSpec]) -> None:
     )
 
 
+def _build_custom_tx_payload(spec: CustomProtocolSpec, cmd: str | bytes | None, params: dict) -> bytes:
+    """将 cmd 或关键字参数编码为通用协议下行文本/字节命令。"""
+    if isinstance(cmd, (bytes, bytearray)):
+        return bytes(cmd)
+    if isinstance(cmd, str) and cmd.strip():
+        text = cmd if cmd.endswith(("\n", "\r")) else (cmd + "\n")
+        return text.encode("utf-8")
+    if "raw" in params and isinstance(params["raw"], (bytes, bytearray)):
+        return bytes(params["raw"])
+
+    lines: list[str] = []
+    used_keys: set[str] = set()
+    fmt_parser = string.Formatter()
+    lower_params = {str(k).lower(): v for k, v in params.items()}
+    for tpl in spec.tx_templates:
+        fields = [fname.lower() for _, fname, _, _ in fmt_parser.parse(tpl) if fname]
+        if fields and all(f in lower_params for f in fields):
+            try:
+                lines.append(tpl.format(**{f: lower_params[f] for f in fields}))
+                used_keys.update(fields)
+            except (KeyError, ValueError):
+                pass
+    for key, val in lower_params.items():
+        if key in used_keys or key == "raw":
+            continue
+        lines.append(f"SET {key.upper()} {val}")
+    if not lines:
+        return b""
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+class CustomGenericDriver(RadarDriver):
+    """通用协议适配器驱动基类，支持二进制/文本解码、帧排队与下行命令发送。"""
+
+    _spec: CustomProtocolSpec
+
+    def __init__(self, spec: CustomProtocolSpec | None = None) -> None:
+        if spec is not None:
+            self._spec = spec
+        self._tr = None
+        self._dec: StreamDecoder | None = None
+        self._pending: deque[RadarFrame] = deque(maxlen=32)
+        self._txt_buf = ""
+        self._endpoint = ""
+        self._good = 0
+        self._bad = 0
+        self._crc_bad = 0
+        self._ctl: dict[str, float] = {"gain": 1.0, "stc": 0.0, "ftc": 0.0}
+        self._last_cmd_status = ""
+
+    def capabilities(self) -> Capabilities:
+        spec = self._spec
+        has_v = spec.mode in ("nmea_ttm", "json_lines", "binary_mcu_polar") or spec.col_vx >= 0 or len(spec.struct_fmt) >= 4
+        return Capabilities(
+            name=spec.label,
+            form=spec.form,
+            source="device",
+            vendor=spec.vendor,
+            has_scan=True,
+            has_azimuth=(spec.form != "point"),
+            has_targets=True,
+            has_velocity=has_v,
+            az_fov=spec.az_fov,
+            range_min=spec.range_min,
+            range_max=spec.range_max,
+            max_targets=32,
+            scan_mode="rotating" if spec.form == "omni" else "staring",
+            scan_rate=10.0,
+            transports=spec.transports,
+            views=("ppi", "ascope", "waterfall", "tracks"),
+            notes=spec.notes or f"零代码通用协议适配器（{spec.mode}）",
+        )
+
+    def open(self, **kwargs) -> None:
+        baud = int(self._spec.baud_rate or 115200)
+        self._endpoint = endpoint_of(kwargs, baud)
+        self._tr = open_transport(self._endpoint, default_baud=baud)
+        self._good = 0
+        self._bad = 0
+        self._crc_bad = 0
+        self._pending.clear()
+        self._txt_buf = ""
+        self._last_cmd_status = ""
+        if self._spec.mode in _BINARY_MODES:
+            self._dec = _make_decoder(self._spec)
+        else:
+            self._dec = None
+
+    def _build_frame(self, caps: Capabilities, tgts: list[Target], extra_meta: dict | None = None) -> RadarFrame:
+        f = pipeline.synthesize_scan(caps, tgts)
+        f.timestamp = time.monotonic()
+        f.source = self._endpoint
+        meta = {
+            "good": self._good,
+            "bad": self._bad,
+            "mode": caps.scan_mode,
+            "scan_period": 1.0 / caps.scan_rate,
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        f.meta = meta
+        return f
+
+    def read(self) -> RadarFrame | None:
+        if self._pending:
+            return self._pending.popleft()
+        if self._tr is None:
+            return None
+        caps = self.capabilities()
+        if self._spec.mode == "binary_mcu_polar" and self._dec is not None:
+            chunk = self._tr.read(4096)
+            if not chunk:
+                time.sleep(0.01)
+                return None
+            pkts = self._dec.feed(chunk)
+            for p in pkts:
+                tgts, extra_meta, ok = parse_mcu_polar_packet(p)
+                if not ok:
+                    self._crc_bad += 1
+                    continue
+                self._good += 1
+                self._bad = self._dec.resync_count + self._crc_bad
+                self._pending.append(self._build_frame(caps, tgts, extra_meta))
+            self._bad = self._dec.resync_count + self._crc_bad
+            return self._pending.popleft() if self._pending else None
+
+        tgts: list[Target] = []
+        if self._spec.mode in _BINARY_MODES and self._dec is not None:
+            chunk = self._tr.read(4096)
+            if not chunk:
+                time.sleep(0.01)
+                return None
+            pkts = self._dec.feed(chunk)
+            self._good += len(pkts)
+            self._bad = self._dec.resync_count
+            for p in pkts:
+                tgts.extend(parse_custom_binary(self._spec, p))
+            if not pkts:
+                return None
+        else:
+            # 批量读取缓冲并按行切分，防止多目标 NMEA/CSV/JSON 突发报文一次只画一个目标
+            chunk = self._tr.read(4096)
+            if chunk:
+                self._txt_buf += chunk.decode("utf-8", errors="ignore")
+            if len(self._txt_buf) > 65536:
+                self._txt_buf = self._txt_buf[-32768:]
+            if "\n" not in self._txt_buf:
+                raw_line = self._tr.readline()
+                if raw_line:
+                    self._txt_buf += raw_line.decode("utf-8", errors="ignore")
+            if "\n" not in self._txt_buf:
+                time.sleep(0.01)
+                return None
+            lines = self._txt_buf.split("\n")
+            self._txt_buf = lines.pop()
+            for ln in lines[:64]:
+                if not ln.strip():
+                    continue
+                parsed = parse_custom_line(self._spec, ln)
+                if parsed:
+                    self._good += 1
+                    tgts.extend(parsed)
+                else:
+                    self._bad += 1
+            if not tgts:
+                return None
+
+        return self._build_frame(caps, tgts)
+
+    def set_control(self, cmd: str | bytes | None = None, **params) -> bool:
+        """向设备发送下行文本或原始字节命令，返回实际写入是否成功。"""
+        if self._tr is None:
+            self._last_cmd_status = "not_connected"
+            return False
+        data = _build_custom_tx_payload(self._spec, cmd, params)
+        if not data:
+            self._last_cmd_status = "empty"
+            return False
+        try:
+            self._tr.write(data)
+        except Exception as exc:
+            self._last_cmd_status = f"error:{exc}"
+            return False
+        for k in ("gain", "stc", "ftc"):
+            if k in params:
+                try:
+                    self._ctl[k] = float(params[k])
+                except (TypeError, ValueError):
+                    pass
+        self._last_cmd_status = "ok"
+        return True
+
+    def control_state(self) -> dict:
+        return {**self._ctl, "last_cmd_status": self._last_cmd_status}
+
+    def close(self) -> None:
+        self._pending.clear()
+        if self._tr is not None:
+            self._tr.close()
+            self._tr = None
+
+    def describe(self) -> str:
+        return f"{self.label} | {self._endpoint}"
+
+
 def build_driver_class(spec: CustomProtocolSpec) -> type[RadarDriver]:
     """为声明式协议构造并注册一个标准 RadarDriver 子类。"""
 
-    class _CustomProtoDriver(RadarDriver):
+    class _CustomProtoDriver(CustomGenericDriver):
         id = spec.id
         label = spec.label
         simulated = False
         source = "device"
         form = spec.form
         vendor = spec.vendor
+        supports_control = bool(spec.tx_templates or spec.mode == "binary_mcu_polar")
         default_baud = int(spec.baud_rate or 115200)
-
-        def __init__(self) -> None:
-            self._spec = spec
-            self._tr = None
-            self._dec: StreamDecoder | None = None
-            self._txt_buf = ""
-            self._endpoint = ""
-            self._good = 0
-            self._bad = 0
-
-        def capabilities(self) -> Capabilities:
-            has_v = spec.mode in ("nmea_ttm", "json_lines") or spec.col_vx >= 0 or len(spec.struct_fmt) >= 4
-            return Capabilities(
-                name=spec.label,
-                form=spec.form,
-                source="device",
-                vendor=spec.vendor,
-                has_scan=True,
-                has_azimuth=(spec.form != "point"),
-                has_targets=True,
-                has_velocity=has_v,
-                az_fov=spec.az_fov,
-                range_min=spec.range_min,
-                range_max=spec.range_max,
-                max_targets=32,
-                scan_mode="rotating" if spec.form == "omni" else "staring",
-                scan_rate=10.0,
-                transports=spec.transports,
-                views=("ppi", "ascope", "waterfall", "tracks"),
-                notes=spec.notes or f"零代码通用协议适配器（{spec.mode}）",
-            )
-
-        def open(self, **kwargs) -> None:
-            baud = int(self._spec.baud_rate or 115200)
-            self._endpoint = endpoint_of(kwargs, baud)
-            self._tr = open_transport(self._endpoint, default_baud=baud)
-            self._good = 0
-            self._bad = 0
-            self._txt_buf = ""
-            if self._spec.mode in ("binary_fixed", "binary_point", "binary_polar"):
-                self._dec = _make_decoder(self._spec)
-            else:
-                self._dec = None
-
-        def read(self) -> RadarFrame | None:
-            if self._tr is None:
-                return None
-            tgts: list[Target] = []
-            if self._spec.mode in ("binary_fixed", "binary_point", "binary_polar") and self._dec is not None:
-                chunk = self._tr.read(4096)
-                if not chunk:
-                    time.sleep(0.01)
-                    return None
-                pkts = self._dec.feed(chunk)
-                self._good += len(pkts)
-                self._bad = self._dec.resync_count
-                for p in pkts:
-                    tgts.extend(parse_custom_binary(self._spec, p))
-                if not pkts:
-                    return None
-            else:
-                # 批量读取缓冲并按行切分，防止多目标 NMEA/CSV/JSON 突发报文一次只画一个目标
-                chunk = self._tr.read(4096)
-                if chunk:
-                    self._txt_buf += chunk.decode("utf-8", errors="ignore")
-                if len(self._txt_buf) > 65536:
-                    self._txt_buf = self._txt_buf[-32768:]
-                if "\n" not in self._txt_buf:
-                    raw_line = self._tr.readline()
-                    if raw_line:
-                        self._txt_buf += raw_line.decode("utf-8", errors="ignore")
-                if "\n" not in self._txt_buf:
-                    time.sleep(0.01)
-                    return None
-                lines = self._txt_buf.split("\n")
-                self._txt_buf = lines.pop()
-                for ln in lines[:64]:
-                    if not ln.strip():
-                        continue
-                    parsed = parse_custom_line(self._spec, ln)
-                    if parsed:
-                        self._good += 1
-                        tgts.extend(parsed)
-                    else:
-                        self._bad += 1
-                if not tgts:
-                    return None
-
-            caps = self.capabilities()
-            f = pipeline.synthesize_scan(caps, tgts)
-            f.timestamp = time.monotonic()
-            f.source = self._endpoint
-            f.meta = {
-                "good": self._good,
-                "bad": self._bad,
-                "mode": caps.scan_mode,
-                "scan_period": 1.0 / caps.scan_rate,
-            }
-            return f
-
-        def close(self) -> None:
-            if self._tr is not None:
-                self._tr.close()
-                self._tr = None
-
-        def describe(self) -> str:
-            return f"{self.label} | {self._endpoint}"
+        _spec = spec
 
     _CustomProtoDriver.__name__ = f"CustomDriver_{spec.id}"
     return register(_CustomProtoDriver)

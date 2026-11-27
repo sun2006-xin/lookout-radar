@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from .. import paths
-from ..core.custom_proto import load_custom_specs, register_specs
+from ..core.custom_proto import CustomGenericDriver, load_custom_specs, register_specs
+
+__all__ = ["CustomGenericDriver", "reload_custom_drivers"]
 
 
 def reload_custom_drivers() -> list[str]:

@@ -3032,6 +3032,239 @@ def test_complex_icd_resync_fixtures() -> None:
     ok("复杂 ICD 抓包与重同步回归：ti_tlv_1020 / mcu_servo_backlash / capture_check 强断言")
 
 
+def test_ti_tlv1020_and_bidirectional_control() -> None:
+    """Task 4: TI TLV 1020/2/1011/1012/4x28B 1010 + _pending 排队 + mcu_servo/mcu_car + 驱动下行 set_control。"""
+    import math
+    import socket
+    import struct
+    import threading
+    from radarscope.core.custom_proto import (
+        CustomProtocolSpec,
+        _crc16_modbus,
+        builtin_presets,
+        parse_custom_binary,
+    )
+    from radarscope.core.driver import available_drivers
+    from radarscope.core.transport import TransportError
+    from radarscope.core.wire_encoders import (
+        TI_MAGIC,
+        encode_car_pose_frame,
+        encode_mcu_polar_frame,
+        encode_ti_tlv_packet,
+    )
+    from radarscope.drivers.ld2450 import LD2450Driver
+    from radarscope.drivers.ti_mmwave import TIMmWaveDriver, parse_ti_tlv_packet
+
+    # 1. TLV 1020 球坐标压缩点云端到端精度 (< 0.25m) + TLV 2 Range Profile 映射 RadarFrame.scan
+    pts_3d = [(2.4, 7.5, 1.35, -1.8, 22.0), (-1.6, 5.2, 0.85, 0.9, 17.5)]
+    rp = [0.15, 0.45, 1.80, 0.60, 0.20]  # 峰值 > 1.0，验证 Q8 解码与 scan 归一化
+    pkt_1020 = encode_ti_tlv_packet(
+        frame_no=11,
+        points=pts_3d,
+        range_profile=rp,
+        tracks=None,
+        include_compressed=True,
+    )
+    tgts_1020, meta_1020 = parse_ti_tlv_packet(pkt_1020)
+    assert len(tgts_1020) == len(pts_3d), f"TLV 1020 应解出 {len(pts_3d)} 点，实际 {len(tgts_1020)}"
+    for got, (exp_x, exp_y, exp_z, _dop, _snr) in zip(tgts_1020, pts_3d):
+        err_3d = math.sqrt((got.x - exp_x) ** 2 + (got.y - exp_y) ** 2 + (got.z - exp_z) ** 2)
+        assert err_3d < 0.25, f"TLV 1020 3D 还原误差 {err_3d:.3f}m >= 0.25m: got={got}"
+    assert "range_profile" in meta_1020 and len(meta_1020["range_profile"]) == len(rp)
+    assert abs(meta_1020["range_profile"][2] - 1.80) < 0.02
+
+    # 2. TLV 1010 恰好 4 条 28B 航迹 (4*28=112B) 歧义修复 + 真 1x112B 航迹兼容
+    tracks4 = [
+        (1, 1.2, 4.0, 0.5, 0.1, -0.2, 0.0),
+        (2, -2.1, 6.5, 0.9, -0.3, 0.4, 0.0),
+        (3, 0.5, 8.2, 1.1, 0.0, -0.5, 0.1),
+        (4, 3.3, 5.1, 0.2, 0.2, 0.1, -0.1),
+    ]
+    pkt_4trk = encode_ti_tlv_packet(frame_no=12, points=[], tracks=tracks4)
+    tgts_4trk, _ = parse_ti_tlv_packet(pkt_4trk)
+    assert len(tgts_4trk) == 4, f"4x28B TLV 1010 应解出 4 条航迹，实际 {len(tgts_4trk)}"
+    assert [t.tid for t in tgts_4trk] == [1, 2, 3, 4]
+    assert abs(tgts_4trk[1].x - (-2.1)) < 1e-4 and abs(tgts_4trk[3].y - 5.1) < 1e-4
+
+    # 真 1x112B 航迹（带加速度和协方差矩阵）不应被误拆为 4 条
+    tlv_112_payload = struct.pack("<I6f3f16f2f", 77, 2.5, 6.0, 1.0, 0.2, -0.3, 0.0, 0.4, 0.1, 0.0, *([0.1] * 16), 1.0, 0.95)
+    assert len(tlv_112_payload) == 112
+    tlv_112_blk = struct.pack("<2I", 1010, 112) + tlv_112_payload
+    pkt_112 = struct.pack("<8s8I", TI_MAGIC, 0x03060000, 40 + len(tlv_112_blk), 0x6843, 13, 13000, 1, 1, 0) + tlv_112_blk
+    tgts_112, _ = parse_ti_tlv_packet(pkt_112)
+    assert len(tgts_112) == 1 and tgts_112[0].tid == 77
+
+    # 3. TLV 1011 (Target Index u8) + TLV 1012 (Target Height <2f maxZ, minZ 回填缺失高度)
+    trk_2d = struct.pack("<I6f", 5, 1.0, 4.0, 0.0, 0.1, 0.2, 0.0) + struct.pack("<I6f", 6, -1.5, 5.0, 0.0, -0.1, 0.1, 0.0)
+    blk_1010 = struct.pack("<2I", 1010, len(trk_2d)) + trk_2d
+    blk_1011 = struct.pack("<2I", 1011, 3) + bytes([0, 1, 255])
+    blk_1012 = struct.pack("<2I", 1012, 16) + struct.pack("<4f", 2.0, 0.4, 1.8, 0.2)
+    body_ext = blk_1010 + blk_1011 + blk_1012
+    pkt_ext = struct.pack("<8s8I", TI_MAGIC, 0x03060000, 40 + len(body_ext), 0x6843, 14, 14000, 2, 3, 0) + body_ext
+    tgts_ext, meta_ext = parse_ti_tlv_packet(pkt_ext)
+    assert meta_ext.get("target_indices") == [0, 1, 255]
+    assert len(meta_ext.get("target_heights", [])) == 2
+    assert abs(tgts_ext[0].z - 1.2) < 1e-4 and abs(tgts_ext[1].z - 1.0) < 1e-4
+
+    # 4. TIMmWaveDriver._pending 帧排队不丢包 + TLV 2 写入 RadarFrame.scan/r_axis/az_axis
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        ti_multi = Path(td) / "ti_multi.bin"
+        ti_multi.write_bytes(pkt_4trk + pkt_1020)
+        ti_drv = TIMmWaveDriver()
+        ti_drv.open(endpoint=f"file://{ti_multi}?chunk=4096&interval=0.0&loop=0")
+        got_frames = []
+        for _ in range(10):
+            try:
+                fr = ti_drv.read()
+            except TransportError:
+                break
+            if fr is not None:
+                got_frames.append(fr)
+        ti_drv.close()
+        assert len(got_frames) == 2, f"TIMmWaveDriver 应通过 _pending 逐包返回 2 帧，实际 {len(got_frames)}"
+        assert len(got_frames[0].targets) == 4
+        f_scan = got_frames[1]
+        assert f_scan.scan is not None and f_scan.scan.shape == (1, len(rp)) and f_scan.scan.dtype == np.float32
+        assert f_scan.az_axis is not None and f_scan.az_axis.shape == (1,) and float(f_scan.az_axis[0]) == 0.0
+        assert f_scan.r_axis is not None and f_scan.r_axis.shape == (len(rp),)
+        assert 0.99 <= float(f_scan.scan.max()) <= 1.0
+
+    # 5. TIMmWaveDriver.set_control() 通过本地 TCP socket 下发命令行
+    def _run_tcp_rx_server(expected_min_bytes: int):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+        rx_buf = bytearray()
+        done = threading.Event()
+
+        def _worker():
+            srv.settimeout(3.0)
+            while not done.is_set() and len(rx_buf) < expected_min_bytes:
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    break
+                with conn:
+                    conn.settimeout(0.2)
+                    dl = time.monotonic() + 1.5
+                    while time.monotonic() < dl and not done.is_set():
+                        try:
+                            d = conn.recv(1024)
+                        except socket.timeout:
+                            if len(rx_buf) >= expected_min_bytes:
+                                break
+                            continue
+                        if not d:
+                            break
+                        rx_buf.extend(d)
+                        if len(rx_buf) >= expected_min_bytes:
+                            break
+            srv.close()
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        return port, rx_buf, done, th
+
+    port_ti, rx_ti, done_ti, th_ti = _run_tcp_rx_server(len(b"sensorStop\nSET GAIN 1.5\n"))
+    ti_ctl = TIMmWaveDriver()
+    assert TIMmWaveDriver.supports_control is True
+    ti_ctl.open(endpoint=f"tcp://127.0.0.1:{port_ti}")
+    try:
+        assert ti_ctl.set_control(cmd="sensorStop") is True
+        assert ti_ctl.set_control(gain=1.5) is True
+        assert ti_ctl._last_cmd_status
+    finally:
+        done_ti.set()
+        ti_ctl.close()
+        th_ti.join(timeout=2.0)
+    rx_ti_bytes = bytes(rx_ti)
+    assert b"sensorStop\n" in rx_ti_bytes and b"SET GAIN 1.5\n" in rx_ti_bytes, f"TI 收到下行命令异常: {rx_ti_bytes!r}"
+
+    # 6. custom_proto binary_mcu_polar + mcu_servo / mcu_car + 坏 CRC 拦截 + tx_templates & set_control
+    presets = {s.id: s for s in builtin_presets()}
+    assert "mcu_servo" in presets and "mcu_car" in presets
+    assert presets["mcu_servo"].mode == "binary_mcu_polar"
+    assert presets["mcu_car"].mode == "binary_mcu_polar"
+    legacy_spec = CustomProtocolSpec.from_dict({"id": "legacy_ok", "label": "Legacy", "mode": "csv_xy"})
+    assert legacy_spec.tx_templates == []
+
+    # 坏 CRC 必须返回空
+    f_polar = encode_mcu_polar_frame(ts_ms=4200, az_deg=30.0, direction=-1, samples=[(4.0, 0.9)])
+    f_pose = encode_car_pose_frame(ts_ms=4210, x=1.2, y=-0.8, yaw_deg=90.0, vx=0.5, vy=0.1)
+    assert len(parse_custom_binary(presets["mcu_servo"], f_polar)) == 1
+    assert parse_custom_binary(presets["mcu_servo"], f_polar[:-1] + bytes([f_polar[-1] ^ 0xFF])) == []
+
+    # 通过 custom_generic 注册驱动回放 mcu_servo_backlash_sample.bin，解出 sweep_dir 与 carrier_pose
+    drivers = available_drivers()
+    assert "mcu_servo" in drivers and "mcu_car" in drivers
+    mcu_bin = Path(__file__).resolve().parent / "fixtures" / "mcu_servo_backlash_sample.bin"
+    servo_drv = drivers["mcu_servo"]()
+    servo_drv.open(endpoint=f"file://{mcu_bin}?chunk=29&interval=0.0&loop=0")
+    servo_frames = []
+    for _ in range(40):
+        try:
+            fr = servo_drv.read()
+        except TransportError:
+            break
+        if fr is not None:
+            servo_frames.append(fr)
+    servo_drv.close()
+    dirs_seen = {fr.meta.get("sweep_dir") for fr in servo_frames if "sweep_dir" in fr.meta}
+    poses_seen = [fr.meta["carrier_pose"] for fr in servo_frames if "carrier_pose" in fr.meta]
+    assert {1, -1}.issubset(dirs_seen), f"mcu_servo 应解出正反 sweep_dir，实际 {dirs_seen}"
+    assert any("mcu_ts_ms" in fr.meta for fr in servo_frames)
+    assert len(poses_seen) >= 1 and {"ts_ms", "x", "y", "yaw_deg", "vx", "vy"}.issubset(poses_seen[0].keys())
+
+    # mcu_car 坏 CRC 拦截 + set_control() TCP 下行命令
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        bad_car_bin = Path(td) / "bad_car.bin"
+        bad_pose = f_pose[:-1] + bytes([f_pose[-1] ^ 0x55])
+        bad_car_bin.write_bytes(bad_pose + f_pose)
+        car_drv = drivers["mcu_car"]()
+        car_drv.open(endpoint=f"file://{bad_car_bin}?chunk=64&interval=0.0&loop=0")
+        car_frames = []
+        for _ in range(10):
+            try:
+                fr = car_drv.read()
+            except TransportError:
+                break
+            if fr is not None:
+                car_frames.append(fr)
+        car_drv.close()
+        assert len(car_frames) == 1 and abs(car_frames[0].meta["carrier_pose"]["x"] - 1.2) < 1e-4
+
+    port_car, rx_car, done_car, th_car = _run_tcp_rx_server(len(b"SET GAIN 2.0\n"))
+    car_ctl = drivers["mcu_car"]()
+    car_ctl.open(endpoint=f"tcp://127.0.0.1:{port_car}")
+    try:
+        assert car_ctl.set_control(cmd="SET GAIN 2.0") is True
+    finally:
+        done_car.set()
+        car_ctl.close()
+        th_car.join(timeout=2.0)
+    assert b"SET GAIN 2.0\n" in bytes(rx_car)
+
+    # 7. LD2450Driver.set_control(mode="single") 发出合法 FD FC FB FA ... 04 03 02 01 指令帧
+    assert LD2450Driver.supports_control is True
+    port_ld, rx_ld, done_ld, th_ld = _run_tcp_rx_server(14 + 12 + 12)
+    ld_drv = LD2450Driver()
+    ld_drv.open(endpoint=f"tcp://127.0.0.1:{port_ld}")
+    try:
+        assert ld_drv.set_control(mode="single") is True
+    finally:
+        done_ld.set()
+        ld_drv.close()
+        th_ld.join(timeout=2.0)
+    raw_ld = bytes(rx_ld)
+    assert raw_ld.startswith(b"\xfd\xfc\xfb\xfa") and raw_ld.endswith(b"\x04\x03\x02\x01")
+    cmd_dec = StreamDecoder(FrameSpec(header=b"\xfd\xfc\xfb\xfa", tail=b"\x04\x03\x02\x01"))
+    cmd_frames = cmd_dec.feed(raw_ld)
+    assert len(cmd_frames) == 3, f"LD2450 single 模式应发送 enable/single/end 3 帧，实际 {len(cmd_frames)}"
+    assert cmd_frames[0][6:8] == b"\xff\x00" and cmd_frames[1][6:8] == b"\x80\x00" and cmd_frames[2][6:8] == b"\xfe\x00"
+    ok("TI TLV 1020/2/1011/1012/4x28B 1010 + _pending + mcu_servo/car + 驱动双向控制")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -3056,7 +3289,8 @@ def main() -> int:
                test_digital_twins_and_ew_battlefields, test_universal_protocol_and_history_db,
                test_phase0_foundation_hardening, test_g1_protocols_and_g2_eval,
                test_h1_h2_i1_runtime_and_geodesy, test_wire_encoders_icd,
-               test_hardware_sim_tcp_roundtrip, test_complex_icd_resync_fixtures):
+               test_hardware_sim_tcp_roundtrip, test_complex_icd_resync_fixtures,
+               test_ti_tlv1020_and_bidirectional_control):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

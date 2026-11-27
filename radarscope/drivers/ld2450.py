@@ -13,10 +13,19 @@ from collections import deque
 from math import hypot
 import time
 
-from ..core.codec import FrameSpec, StreamDecoder
+from ..core.codec import FrameSpec, StreamDecoder, build_command
 from ..core.driver import RadarDriver, register
 from ..core.model import Capabilities, RadarFrame, Target
 from ..core.transport import endpoint_of, open_transport
+
+_CMD_H = b"\xfd\xfc\xfb\xfa"
+_CMD_T = b"\x04\x03\x02\x01"
+_LD2450_CMDS: dict[str, tuple[int, bytes]] = {
+    "enable_cfg": (0x00FF, b"\x01\x00"),
+    "end_cfg": (0x00FE, b""),
+    "single_target": (0x0080, b""),
+    "multi_target": (0x0090, b""),
+}
 
 
 def _decode_sign_magnitude(raw: int) -> int:
@@ -33,6 +42,7 @@ class LD2450Driver(RadarDriver):
     source = "device"
     form = "sector"
     vendor = "海凌科"
+    supports_control = True
     default_baud = 256000
 
     def __init__(self) -> None:
@@ -40,6 +50,8 @@ class LD2450Driver(RadarDriver):
         self._dec: StreamDecoder | None = None
         self._pending: deque[RadarFrame] = deque(maxlen=32)
         self._endpoint = ""
+        self._mode = "multi"
+        self._last_cmd_status = ""
 
     def capabilities(self) -> Capabilities:
         return Capabilities(
@@ -123,6 +135,56 @@ class LD2450Driver(RadarDriver):
             source=self.label,
             meta={"n": len(targets)},
         )
+
+    def set_control(self, mode: str | None = None, cmd: str | None = None, **params) -> bool:
+        """下发海凌科 LD2450 配置帧（FD FC FB FA ... 04 03 02 01）。"""
+        if self._tr is None:
+            self._last_cmd_status = "not_connected"
+            return False
+
+        frames: list[bytes] = []
+        if cmd is not None:
+            if isinstance(cmd, (bytes, bytearray)):
+                frames.append(bytes(cmd))
+            else:
+                key = str(cmd).strip().lower()
+                alias = {"single": "single_target", "multi": "multi_target"}.get(key, key)
+                if alias not in _LD2450_CMDS:
+                    self._last_cmd_status = f"invalid_cmd:{cmd}"
+                    return False
+                word, payload = _LD2450_CMDS[alias]
+                frames.append(build_command(_CMD_H, word.to_bytes(2, "little") + payload, _CMD_T))
+
+        if mode is not None:
+            m = str(mode).strip().lower()
+            target_cmd = {
+                "single": "single_target",
+                "single_target": "single_target",
+                "multi": "multi_target",
+                "multi_target": "multi_target",
+            }.get(m)
+            if target_cmd is None:
+                self._last_cmd_status = f"invalid_mode:{mode}"
+                return False
+            for step in ("enable_cfg", target_cmd, "end_cfg"):
+                word, payload = _LD2450_CMDS[step]
+                frames.append(build_command(_CMD_H, word.to_bytes(2, "little") + payload, _CMD_T))
+            self._mode = "single" if target_cmd == "single_target" else "multi"
+
+        if not frames:
+            self._last_cmd_status = "empty"
+            return False
+
+        try:
+            self._tr.write(b"".join(frames))
+        except Exception as exc:
+            self._last_cmd_status = f"error:{exc}"
+            return False
+        self._last_cmd_status = f"ok:{mode or cmd}"
+        return True
+
+    def control_state(self) -> dict:
+        return {"mode": self._mode, "last_cmd_status": self._last_cmd_status}
 
     def describe(self) -> str:
         return f"{self._endpoint} · 三目标跟踪"
