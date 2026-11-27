@@ -2668,6 +2668,139 @@ def test_wire_encoders_icd() -> None:
     ok("线协议编码器：TI TLV(1/7/2/1010/1020) / LD2450 / LD19 CRC8 / MCU AA55 / 控制命令")
 
 
+def test_hardware_sim_tcp_roundtrip() -> None:
+    """外部虚拟硬件发包台：真实 TCP/UDP 往返、多协议分派、回放、下行控制与子进程助手。"""
+    import socket
+    from radarscope.drivers.ldlidar import parse_packet as ld19_parse
+    from radarscope.drivers.ti_mmwave import parse_ti_tlv_packet
+    from radarscope.ui.controllers import ConnectionController
+    from tools.hardware_sim import HardwareSimServer
+
+    # 1. mcu_servo TCP 往返 + 下行控制命令 + 真值快照 + 安全停止
+    srv = HardwareSimServer(
+        protocol="mcu_servo",
+        transport="tcp",
+        port=0,
+        rate_hz=25.0,
+        backlash_deg=3.0,
+        car_speed=1.0,
+    )
+    srv.start()
+    try:
+        assert srv.bound_port > 0, f"应绑定有效端口，实际 {srv.bound_port}"
+        rx = bytearray()
+        with socket.create_connection(("127.0.0.1", srv.bound_port), timeout=2.0) as sock:
+            sock.settimeout(0.5)
+            sock.sendall(b"SET GAIN 1.5\n")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                rx.extend(chunk)
+                if b"\xaa\x55" in rx and abs(srv.state()["gain"] - 1.5) < 1e-6:
+                    break
+
+        assert b"\xaa\x55" in rx, f"未收到 MCU AA55 帧头，收到 {len(rx)} 字节"
+        st = srv.state()
+        assert st["gain"] == 1.5, f"下行命令未生效：{st}"
+        assert st["tx_frames"] >= 1 and st["tx_bytes"] > 0 and st["rx_cmds"] >= 1, st
+        for key in ("gain", "stc", "ftc", "range_max", "rate_hz", "paused", "tx_bytes", "tx_frames", "rx_cmds", "protocol"):
+            assert key in st, f"state() 缺少键 {key}"
+
+        truth = srv.truth_snapshot()
+        assert "ts" in truth and "carrier" in truth and "targets" in truth
+        assert len(truth["targets"]) >= 1
+        assert abs(truth["carrier"]["vx"]) + abs(truth["carrier"]["vy"]) > 0.1, truth["carrier"]
+    finally:
+        srv.stop()
+        srv.stop()  # 重复调用 stop() 必须安全
+
+    # 2. 其余协议编码管线与 chunk_jitter 校验（ti_mmwave / ld2450 / ld19 / mcu_car）
+    for proto, marker_fn in (
+        ("ti_mmwave", lambda b: b"\x02\x01\x04\x03\x06\x05\x08\x07" in b and len(parse_ti_tlv_packet(b[b.index(b"\x02\x01\x04\x03\x06\x05\x08\x07"):])[0]) >= 1),
+        ("ld2450", lambda b: b"\xaa\xff\x03\x00" in b and b"\x55\xcc" in b),
+        ("ld19", lambda b: b"\x54\x2c" in b and ld19_parse(b[b.index(b"\x54\x2c"):b.index(b"\x54\x2c") + 47]) is not None),
+        ("mcu_car", lambda b: b"\xaa\x55" in b and b"\x1b\x00\x02" in b),
+    ):
+        p_srv = HardwareSimServer(protocol=proto, transport="tcp", port=0, rate_hz=40.0, chunk_jitter=(proto == "mcu_car"))
+        p_srv.start()
+        try:
+            buf = bytearray()
+            with socket.create_connection(("127.0.0.1", p_srv.bound_port), timeout=2.0) as sock:
+                sock.settimeout(0.5)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and len(buf) < 512:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) >= 64 and marker_fn(bytes(buf)):
+                        break
+            assert marker_fn(bytes(buf)), f"协议 {proto} TCP 输出校验失败，收到 {len(buf)}B"
+        finally:
+            p_srv.stop()
+
+    # 3. replay_file 分片回放
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        bin_path = Path(td) / "raw.bin"
+        bin_path.write_bytes(b"\xaa\x55RAW_REPLAY_PAYLOAD!" * 4)
+        r_srv = HardwareSimServer(protocol="mcu_servo", transport="tcp", port=0, rate_hz=50.0, replay_file=bin_path)
+        r_srv.start()
+        try:
+            got = bytearray()
+            with socket.create_connection(("127.0.0.1", r_srv.bound_port), timeout=2.0) as sock:
+                sock.settimeout(0.5)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    got.extend(chunk)
+                    if b"RAW_REPLAY_PAYLOAD!" in got:
+                        break
+            assert b"RAW_REPLAY_PAYLOAD!" in got, f"replay_file 回放失败：{got!r}"
+        finally:
+            r_srv.stop()
+
+    # 4. ConnectionController 独立子进程托管助手
+    ctl = ConnectionController()
+    ep = ctl.launch_hardware_sim(protocol="ti_mmwave", port=0, rate_hz=30.0)
+    try:
+        assert ep.startswith("tcp://127.0.0.1:"), f"非法端点：{ep}"
+        host_port = ep.split("://", 1)[1]
+        h, p_str = host_port.rsplit(":", 1)
+        got = bytearray()
+        with socket.create_connection((h, int(p_str)), timeout=2.0) as sock:
+            sock.settimeout(0.5)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                got.extend(chunk)
+                if b"\x02\x01\x04\x03\x06\x05\x08\x07" in got:
+                    break
+        assert b"\x02\x01\x04\x03\x06\x05\x08\x07" in got, "子进程仿真未收到 TI Magic"
+    finally:
+        ctl.stop_hardware_sim()
+        ctl.stop_hardware_sim()  # 重复回收必须安全
+
+    ok("外部虚拟硬件发包台：TCP 真实收发 / 多协议 / 回放 / 下行控制 / 子进程助手")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -2691,7 +2824,8 @@ def main() -> int:
                test_mission_recorder_and_recompute_compare, test_hardware_readiness_guards,
                test_digital_twins_and_ew_battlefields, test_universal_protocol_and_history_db,
                test_phase0_foundation_hardening, test_g1_protocols_and_g2_eval,
-               test_h1_h2_i1_runtime_and_geodesy, test_wire_encoders_icd):
+               test_h1_h2_i1_runtime_and_geodesy, test_wire_encoders_icd,
+               test_hardware_sim_tcp_roundtrip):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

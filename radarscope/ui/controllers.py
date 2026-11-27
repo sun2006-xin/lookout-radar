@@ -17,6 +17,8 @@ A1：mainwindow 一度长到 1580 行，成了"什么都知道"的上帝对象�
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -442,6 +444,90 @@ class ConnectionController:
         self.endpoint_combo.setCurrentText(str(p))
         self._log_level("info", f"开始回放 {p.name}")
         self._toggle_connect()
+
+    def launch_hardware_sim(self, protocol: str = "ti_mmwave", port: int = 9100, **opts) -> str:
+        """以独立外部子进程启动 tools/hardware_sim.py，并返回真实端点字符串。"""
+        self.stop_hardware_sim()
+
+        script = Path(__file__).resolve().parents[2] / "tools" / "hardware_sim.py"
+        if not script.exists():
+            raise FileNotFoundError(f"外部虚拟硬件脚本不存在：{script}")
+
+        transport = str(opts.get("transport", "tcp"))
+        host = str(opts.get("host", "127.0.0.1"))
+        port_int = int(port)
+
+        cmd = [
+            sys.executable,
+            str(script),
+            "--protocol", str(protocol),
+            "--transport", transport,
+            "--host", host,
+            "--port", str(port_int),
+        ]
+        if "rate_hz" in opts or "rate" in opts:
+            rate_val = opts.get("rate_hz", opts.get("rate"))
+            cmd.extend(["--rate", str(float(rate_val))])
+        if "backlash_deg" in opts:
+            cmd.extend(["--backlash-deg", str(float(opts["backlash_deg"]))])
+        if "car_speed" in opts:
+            cmd.extend(["--car-speed", str(float(opts["car_speed"]))])
+        if "replay_file" in opts or "replay" in opts:
+            rep = opts.get("replay_file", opts.get("replay"))
+            if rep:
+                cmd.extend(["--replay", str(rep)])
+        if "drop_rate" in opts:
+            cmd.extend(["--drop-rate", str(float(opts["drop_rate"]))])
+        if opts.get("chunk_jitter"):
+            cmd.append("--chunk-jitter")
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(script.parents[1]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self._hw_sim_proc = proc
+
+        endpoint = f"{transport}://{host}:{port_int}"
+        if proc.stdout is not None:
+            line = proc.stdout.readline().strip()
+            if line.startswith("LISTENING "):
+                parts = line.split()
+                if len(parts) >= 2:
+                    endpoint = parts[1]
+
+        if proc.poll() is not None:
+            err_out = proc.stderr.read().strip() if proc.stderr is not None else ""
+            self.stop_hardware_sim()
+            raise RuntimeError(f"虚拟硬件子进程启动失败（exit={proc.returncode}）：{err_out}")
+
+        return endpoint
+
+    def stop_hardware_sim(self) -> None:
+        """安全终止并回收外部虚拟硬件子进程。"""
+        proc = getattr(self, "_hw_sim_proc", None)
+        self._hw_sim_proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError as exc:
+                        LOG.debug("关闭虚拟硬件子进程管道失败：%s", exc)
 
     # ================================================================== #
 

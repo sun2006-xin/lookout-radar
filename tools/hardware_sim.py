@@ -1,0 +1,827 @@
+"""独立外部虚拟硬件与场景发包台（TCP / UDP / Serial + 物理场景推进 + 下行控制）。
+
+本模块完全独立于 PyQt5 与主控 UI 进程运行，通过真实网络/串口字节流与 Lookout 通信：
+  - 支持协议表驱动分派：ti_mmwave / ld2450 / ld19 / mcu_servo / mcu_car
+  - 支持外部 .bin 原始字节流分片回放（--replay）
+  - 支持物理推进（静态墙体杂波 + 多运动目标 + 小车自运动 + 舵机反向 backlash）
+  - 支持同一连接/端口非阻塞接收上位机下行命令（SET GAIN/STC/FTC/RANGE/RATE/PAUSED 等）
+
+用法：
+    python tools/hardware_sim.py --protocol mcu_servo --transport tcp --host 127.0.0.1 --port 9100 --rate 20
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import logging
+import math
+from pathlib import Path
+import random
+import select
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+from typing import Callable
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from radarscope.core.wire_encoders import (
+    encode_car_pose_frame,
+    encode_ld19_packet,
+    encode_ld2450_frame,
+    encode_mcu_polar_frame,
+    encode_ti_tlv_packet,
+    parse_host_command,
+)
+
+LOG = logging.getLogger("hardware_sim")
+
+_SUPPORTED_TRANSPORTS = ("tcp", "udp", "serial")
+
+
+@dataclass
+class _SimTarget:
+    name: str
+    tid: int
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    rcs: float
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def _extract_commands(buf: bytearray, flush_incomplete_text: bool = False) -> list[bytes]:
+    """从字节流缓冲中切出文本命令（换行结束）与 AA 55 MCU 二进制控制帧。"""
+    cmds: list[bytes] = []
+    while buf:
+        if buf.startswith(b"\xaa\x55"):
+            if len(buf) < 4:
+                break
+            payload_len = struct.unpack_from("<H", buf, 2)[0]
+            if payload_len < 3 or payload_len > 4096:
+                del buf[:1]
+                continue
+            total = 4 + payload_len
+            if len(buf) < total:
+                break
+            cmds.append(bytes(buf[:total]))
+            del buf[:total]
+            continue
+
+        nl = buf.find(b"\n")
+        mcu = buf.find(b"\xaa\x55")
+        if nl >= 0 and (mcu < 0 or nl < mcu):
+            line = bytes(buf[: nl + 1]).strip()
+            del buf[: nl + 1]
+            if line:
+                cmds.append(line)
+        elif mcu > 0:
+            chunk = bytes(buf[:mcu]).strip()
+            del buf[:mcu]
+            if chunk:
+                cmds.append(chunk)
+        elif flush_incomplete_text:
+            chunk = bytes(buf).strip()
+            buf.clear()
+            if chunk:
+                cmds.append(chunk)
+        else:
+            break
+    return cmds
+
+
+def _ray_circle_hit(sin_a: float, cos_a: float, cx: float, cy: float, radius: float) -> float | None:
+    """从原点沿 (sin_a, cos_a) 射线与圆 (cx, cy, radius) 的最近正交点距离。"""
+    proj = cx * sin_a + cy * cos_a
+    if proj <= 0.0:
+        return None
+    perp_sq = (cx * cx + cy * cy) - proj * proj
+    r_sq = radius * radius
+    if perp_sq > r_sq:
+        return None
+    dist = proj - math.sqrt(max(0.0, r_sq - perp_sq))
+    return dist if dist > 0.05 else None
+
+
+class HardwareSimServer:
+    """独立外部虚拟硬件发包与下行命令响应服务器。"""
+
+    def __init__(
+        self,
+        protocol: str = "mcu_servo",
+        transport: str = "tcp",
+        host: str = "127.0.0.1",
+        port: int = 0,
+        rate_hz: float = 20.0,
+        chunk_jitter: bool = False,
+        drop_rate: float = 0.0,
+        backlash_deg: float = 0.0,
+        car_speed: float = 0.0,
+        replay_file: str | Path | None = None,
+    ) -> None:
+        if protocol not in _PROTOCOL_ENCODERS:
+            raise ValueError(
+                f"Unsupported protocol {protocol!r}; expected one of {sorted(_PROTOCOL_ENCODERS)}"
+            )
+        if transport not in _SUPPORTED_TRANSPORTS:
+            raise ValueError(
+                f"Unsupported transport {transport!r}; expected one of {_SUPPORTED_TRANSPORTS}"
+            )
+
+        self.protocol = str(protocol)
+        self.transport = str(transport)
+        self.host = str(host)
+        self.port = int(port)
+        self.bound_port: int = int(port)
+        self.chunk_jitter = bool(chunk_jitter)
+        self.drop_rate = _clamp(float(drop_rate), 0.0, 1.0)
+        self.backlash_deg = float(backlash_deg)
+        self.car_speed = max(0.0, float(car_speed))
+        self.replay_file = Path(replay_file) if replay_file is not None else None
+
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._rng = random.Random(2026)
+
+        # 运行时可调控制参数
+        self._gain: float = 1.0
+        self._stc: float = 0.0
+        self._ftc: float = 0.0
+        self._range_max: float = 12.0
+        self._rate_hz: float = _clamp(float(rate_hz), 0.5, 200.0)
+        self._paused: bool = False
+        self._tx_bytes: int = 0
+        self._tx_frames: int = 0
+        self._rx_cmds: int = 0
+
+        # 物理场景真值状态
+        self._sim_ts: float = 0.0
+        self._frame_no: int = 0
+        self._carrier_x: float = 0.0
+        self._carrier_y: float = 0.0
+        self._carrier_yaw_deg: float = 0.0
+        self._carrier_vx: float = 0.0
+        self._carrier_vy: float = 0.0
+
+        self._servo_az_deg: float = -60.0
+        self._servo_dir: int = 1
+        self._ld19_az_deg: float = 0.0
+
+        self._targets: list[_SimTarget] = [
+            _SimTarget("T1", 1, 1.2, 2.5, 0.8, 0.35, -0.12, 0.85),
+            _SimTarget("T2", 2, -1.6, 3.8, 1.2, 0.18, 0.25, 0.68),
+            _SimTarget("T3", 3, 2.2, 4.6, 0.5, -0.30, 0.08, 0.52),
+        ]
+        self._wall_clutter: tuple[tuple[float, float, float, float], ...] = (
+            (-2.5, 5.4, 0.0, 0.52),
+            (0.9, 5.5, 0.0, 0.58),
+            (2.8, 5.1, 0.0, 0.48),
+        )
+
+        # 传输句柄
+        self._srv_sock: socket.socket | None = None
+        self._udp_sock: socket.socket | None = None
+        self._serial_dev = None
+        self._tcp_clients: dict[socket.socket, bytearray] = {}
+        self._udp_peers: set[tuple[str, int]] = set()
+        self._serial_rx_buf = bytearray()
+
+        # 回放缓冲
+        self._replay_data: bytes = b""
+        self._replay_off: int = 0
+
+    def start(self) -> None:
+        """绑定监听端口或打开串口，并启动后台仿真与网络循环线程。"""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        if self.replay_file is not None:
+            if not self.replay_file.exists():
+                raise FileNotFoundError(f"Replay file not found: {self.replay_file}")
+            self._replay_data = self.replay_file.read_bytes()
+            self._replay_off = 0
+
+        self._stop_ev.clear()
+        self._open_transport()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"hw-sim-{self.protocol}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """安全停止后台线程并释放所有 socket / 串口句柄（可重复调用）。"""
+        self._stop_ev.set()
+        thr = self._thread
+        if thr is not None and thr.is_alive():
+            thr.join(timeout=2.0)
+        self._thread = None
+        self._close_transport()
+
+    def state(self) -> dict:
+        """返回当前内部运行时控制参数与收发计数快照。"""
+        with self._lock:
+            return {
+                "gain": self._gain,
+                "stc": self._stc,
+                "ftc": self._ftc,
+                "range_max": self._range_max,
+                "rate_hz": self._rate_hz,
+                "paused": self._paused,
+                "tx_bytes": self._tx_bytes,
+                "tx_frames": self._tx_frames,
+                "rx_cmds": self._rx_cmds,
+                "protocol": self.protocol,
+                "transport": self.transport,
+                "bound_port": self.bound_port,
+            }
+
+    def truth_snapshot(self) -> dict:
+        """返回当前真实世界物理基准（供 SIL 闭环精度评测对比）。"""
+        with self._lock:
+            return {
+                "ts": self._sim_ts,
+                "carrier": {
+                    "x": self._carrier_x,
+                    "y": self._carrier_y,
+                    "yaw_deg": self._carrier_yaw_deg,
+                    "vx": self._carrier_vx,
+                    "vy": self._carrier_vy,
+                },
+                "targets": [
+                    {
+                        "name": t.name,
+                        "x": t.x,
+                        "y": t.y,
+                        "z": t.z,
+                        "vx": t.vx,
+                        "vy": t.vy,
+                        "rcs": t.rcs,
+                    }
+                    for t in self._targets
+                ],
+            }
+
+    # ------------------------------------------------------------------ #
+    # 传输生命周期
+    # ------------------------------------------------------------------ #
+    def _open_transport(self) -> None:
+        if self.transport == "tcp":
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.port))
+            sock.listen(8)
+            sock.setblocking(False)
+            self._srv_sock = sock
+            self.bound_port = int(sock.getsockname()[1])
+        elif self.transport == "udp":
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.port))
+            sock.setblocking(False)
+            self._udp_sock = sock
+            self.bound_port = int(sock.getsockname()[1])
+        else:
+            try:
+                import serial
+            except ImportError as exc:
+                raise RuntimeError("Serial transport requires pyserial to be installed") from exc
+            baud = self.port if self.port > 300 else 256000
+            self._serial_dev = serial.serial_for_url(self.host, baudrate=baud, timeout=0)
+            self.bound_port = 0
+
+    def _close_transport(self) -> None:
+        for sock in list(self._tcp_clients):
+            self._drop_tcp_client(sock)
+        self._tcp_clients.clear()
+        self._udp_peers.clear()
+
+        for attr in ("_srv_sock", "_udp_sock"):
+            sock = getattr(self, attr, None)
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError as exc:
+                    LOG.debug("Socket close ignored: %s", exc)
+                setattr(self, attr, None)
+
+        if self._serial_dev is not None:
+            try:
+                self._serial_dev.close()
+            except OSError as exc:
+                LOG.debug("Serial close ignored: %s", exc)
+            self._serial_dev = None
+
+    def _drop_tcp_client(self, sock: socket.socket) -> None:
+        self._tcp_clients.pop(sock, None)
+        try:
+            sock.close()
+        except OSError as exc:
+            LOG.debug("Client socket close ignored: %s", exc)
+
+    # ------------------------------------------------------------------ #
+    # 主循环与 IO 调度
+    # ------------------------------------------------------------------ #
+    def _run_loop(self) -> None:
+        last_mono = time.monotonic()
+        next_tx = last_mono
+        while not self._stop_ev.is_set():
+            with self._lock:
+                rate_hz = self._rate_hz
+            interval = 1.0 / max(0.5, rate_hz)
+            wait_s = min(0.02, max(0.001, next_tx - time.monotonic()))
+            self._poll_io(wait_s)
+
+            now = time.monotonic()
+            if now < next_tx:
+                continue
+            dt = _clamp(now - last_mono, 0.0, 0.25)
+            last_mono = now
+            next_tx = max(now, next_tx + interval)
+            self._step_and_emit(dt)
+
+    def _poll_io(self, timeout_s: float) -> None:
+        if self.transport == "tcp":
+            self._poll_tcp(timeout_s)
+        elif self.transport == "udp":
+            self._poll_udp(timeout_s)
+        else:
+            self._poll_serial(timeout_s)
+
+    def _poll_tcp(self, timeout_s: float) -> None:
+        if self._srv_sock is None:
+            return
+        rlist: list[socket.socket] = [self._srv_sock, *self._tcp_clients.keys()]
+        try:
+            readable, _, _ = select.select(rlist, [], [], timeout_s)
+        except (OSError, ValueError):
+            return
+
+        for sock in readable:
+            if sock is self._srv_sock:
+                try:
+                    conn, _addr = self._srv_sock.accept()
+                except OSError:
+                    continue
+                conn.setblocking(False)
+                self._tcp_clients[conn] = bytearray()
+                continue
+
+            try:
+                chunk = sock.recv(4096)
+            except OSError:
+                self._drop_tcp_client(sock)
+                continue
+            if not chunk:
+                self._drop_tcp_client(sock)
+                continue
+            buf = self._tcp_clients.get(sock)
+            if buf is None:
+                continue
+            buf.extend(chunk)
+            for raw_cmd in _extract_commands(buf, flush_incomplete_text=False):
+                self._handle_command(raw_cmd)
+
+    def _poll_udp(self, timeout_s: float) -> None:
+        if self._udp_sock is None:
+            return
+        try:
+            readable, _, _ = select.select([self._udp_sock], [], [], timeout_s)
+        except (OSError, ValueError):
+            return
+        if not readable:
+            return
+        while True:
+            try:
+                data, peer = self._udp_sock.recvfrom(65535)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            self._udp_peers.add(peer)
+            if data:
+                for raw_cmd in _extract_commands(bytearray(data), flush_incomplete_text=True):
+                    self._handle_command(raw_cmd)
+
+    def _poll_serial(self, timeout_s: float) -> None:
+        if self._serial_dev is None:
+            time.sleep(timeout_s)
+            return
+        try:
+            waiting = getattr(self._serial_dev, "in_waiting", 0)
+            chunk = self._serial_dev.read(max(1, int(waiting))) if waiting else b""
+        except OSError as exc:
+            LOG.warning("Serial read failed: %s", exc)
+            time.sleep(timeout_s)
+            return
+        if chunk:
+            self._serial_rx_buf.extend(chunk)
+            for raw_cmd in _extract_commands(self._serial_rx_buf, flush_incomplete_text=False):
+                self._handle_command(raw_cmd)
+        else:
+            time.sleep(timeout_s)
+
+    def _handle_command(self, raw_cmd: bytes) -> None:
+        parsed = parse_host_command(raw_cmd)
+        if parsed.get("error") or not parsed.get("cmd"):
+            return
+        cmd_upper = str(parsed["cmd"]).upper()
+        params: dict[str, float] = parsed.get("params", {})
+        args = [str(a).upper() for a in parsed.get("args", [])]
+
+        with self._lock:
+            self._rx_cmds += 1
+            if "gain" in params:
+                self._gain = _clamp(float(params["gain"]), 0.01, 20.0)
+            if "stc" in params:
+                self._stc = _clamp(float(params["stc"]), 0.0, 1.0)
+            if "ftc" in params:
+                self._ftc = _clamp(float(params["ftc"]), 0.0, 1.0)
+            if "range_max" in params:
+                self._range_max = max(0.5, float(params["range_max"]))
+            elif "range" in params:
+                self._range_max = max(0.5, float(params["range"]))
+            if "rate_hz" in params:
+                self._rate_hz = _clamp(float(params["rate_hz"]), 0.5, 200.0)
+            elif "rate" in params:
+                self._rate_hz = _clamp(float(params["rate"]), 0.5, 200.0)
+            if "paused" in params:
+                self._paused = bool(float(params["paused"]) != 0.0)
+            elif cmd_upper == "SET" and len(args) >= 2 and args[0] == "PAUSED":
+                self._paused = args[1] in ("1", "TRUE", "ON", "YES")
+
+            if cmd_upper in ("PAUSE", "SENSORSTOP", "STOP"):
+                self._paused = True
+            elif cmd_upper in ("RESUME", "SENSORSTART", "START"):
+                self._paused = False
+
+    # ------------------------------------------------------------------ #
+    # 物理推进与协议编码
+    # ------------------------------------------------------------------ #
+    def _step_and_emit(self, dt: float) -> None:
+        with self._lock:
+            paused = self._paused
+            if paused:
+                return
+            self._advance_physics_locked(dt)
+            self._frame_no += 1
+            if self._replay_data:
+                payload = self._next_replay_chunk_locked()
+            else:
+                payload = _PROTOCOL_ENCODERS[self.protocol](self)
+            drop_rate = self.drop_rate
+
+        if not payload:
+            return
+        if drop_rate > 0.0 and self._rng.random() < drop_rate:
+            return
+
+        sent_ok = self._transmit_payload(payload)
+        if sent_ok:
+            with self._lock:
+                self._tx_frames += 1
+                self._tx_bytes += len(payload)
+
+    def _advance_physics_locked(self, dt: float) -> None:
+        self._sim_ts += dt
+
+        # 1. 小车自身运动（0° 为正前方 +Y，90° 为正右方 +X）
+        if self.car_speed > 0.0:
+            turn_dps = 12.0
+            self._carrier_yaw_deg = (self._carrier_yaw_deg + turn_dps * dt) % 360.0
+            yaw_rad = math.radians(self._carrier_yaw_deg)
+            self._carrier_vx = self.car_speed * math.sin(yaw_rad)
+            self._carrier_vy = self.car_speed * math.cos(yaw_rad)
+            self._carrier_x += self._carrier_vx * dt
+            self._carrier_y += self._carrier_vy * dt
+        else:
+            self._carrier_vx = 0.0
+            self._carrier_vy = 0.0
+
+        # 2. 运动目标推进与边界反射
+        bound = max(4.0, self._range_max * 0.85)
+        for tgt in self._targets:
+            tgt.x += tgt.vx * dt
+            tgt.y += tgt.vy * dt
+            if abs(tgt.x - self._carrier_x) > bound:
+                tgt.vx = -tgt.vx
+                tgt.x = self._carrier_x + math.copysign(bound, tgt.x - self._carrier_x)
+            if (tgt.y - self._carrier_y) < 0.8 or (tgt.y - self._carrier_y) > bound:
+                tgt.vy = -tgt.vy
+                tgt.y = _clamp(tgt.y, self._carrier_y + 0.8, self._carrier_y + bound)
+
+        # 3. 舵机往复扫掠（-60° ~ +60°）与 LD19 全向扫掠推进
+        next_az = self._servo_az_deg + self._servo_dir * 6.0
+        if next_az >= 60.0:
+            self._servo_az_deg = 60.0
+            self._servo_dir = -1
+        elif next_az <= -60.0:
+            self._servo_az_deg = -60.0
+            self._servo_dir = 1
+        else:
+            self._servo_az_deg = next_az
+
+        self._ld19_az_deg = (self._ld19_az_deg + 36.0) % 360.0
+
+    def _body_scatterers_locked(self) -> list[tuple[int, float, float, float, float, float, float, bool]]:
+        """将世界坐标目标与静态杂波变换至本车体坐标系（需在锁内调用）。
+
+        返回元组列表：(tid, bx, by, bz, bvx, bvy, rcs, is_clutter)
+        """
+        yaw_rad = math.radians(self._carrier_yaw_deg)
+        cy_cos = math.cos(yaw_rad)
+        cy_sin = math.sin(yaw_rad)
+
+        out: list[tuple[int, float, float, float, float, float, float, bool]] = []
+        for tgt in self._targets:
+            dx = tgt.x - self._carrier_x
+            dy = tgt.y - self._carrier_y
+            bx = dx * cy_cos - dy * cy_sin
+            by = dx * cy_sin + dy * cy_cos
+            rvx = tgt.vx - self._carrier_vx
+            rvy = tgt.vy - self._carrier_vy
+            bvx = rvx * cy_cos - rvy * cy_sin
+            bvy = rvx * cy_sin + rvy * cy_cos
+            out.append((tgt.tid, bx, by, tgt.z, bvx, bvy, tgt.rcs, False))
+
+        for idx, (wx, wy, wz, rcs) in enumerate(self._wall_clutter, start=101):
+            dx = wx - self._carrier_x
+            dy = wy - self._carrier_y
+            bx = dx * cy_cos - dy * cy_sin
+            by = dx * cy_sin + dy * cy_cos
+            bvx = -self._carrier_vx * cy_cos + self._carrier_vy * cy_sin
+            bvy = -self._carrier_vx * cy_sin - self._carrier_vy * cy_cos
+            out.append((idx, bx, by, wz, bvx, bvy, rcs, True))
+
+        return out
+
+    def _effective_energy_locked(self, r_m: float, rcs: float, is_clutter: bool) -> float:
+        stc_factor = max(0.05, 1.0 - self._stc * math.exp(-r_m / 2.5))
+        ftc_factor = max(0.05, 1.0 - 0.8 * self._ftc) if is_clutter else max(0.2, 1.0 - 0.25 * self._ftc)
+        return rcs * self._gain * stc_factor * ftc_factor
+
+    def _next_replay_chunk_locked(self) -> bytes:
+        data = self._replay_data
+        if not data:
+            return b""
+        step = min(128, max(16, len(data) // 20))
+        end = self._replay_off + step
+        if end <= len(data):
+            chunk = data[self._replay_off:end]
+            self._replay_off = 0 if end == len(data) else end
+            return chunk
+        part1 = data[self._replay_off:]
+        rem = step - len(part1)
+        part2 = data[:rem]
+        self._replay_off = rem % len(data)
+        return part1 + part2
+
+    def _encode_ti_mmwave_locked(self) -> bytes:
+        scatterers = self._body_scatterers_locked()
+        points: list[tuple[float, float, float, float, float]] = []
+        tracks: list[tuple[int, float, float, float, float, float, float]] = []
+        rp = [0.05 * self._gain] * 32
+
+        for tid, bx, by, bz, bvx, bvy, rcs, is_clutter in scatterers:
+            r_m = math.hypot(bx, by)
+            if r_m < 0.1 or r_m > self._range_max:
+                continue
+            energy = self._effective_energy_locked(r_m, rcs, is_clutter)
+            if energy < 0.05:
+                continue
+            dop = (bvx * bx + bvy * by) / r_m
+            snr_db = _clamp(18.0 * energy, 1.0, 45.0)
+            points.append((bx, by, bz, dop, snr_db))
+            rp_bin = min(31, max(0, int((r_m / self._range_max) * 32)))
+            rp[rp_bin] = max(rp[rp_bin], energy)
+            if not is_clutter:
+                tracks.append((tid, bx, by, bz, bvx, bvy, 0.0))
+
+        return encode_ti_tlv_packet(
+            frame_no=self._frame_no,
+            points=points,
+            range_profile=rp,
+            tracks=tracks,
+        )
+
+    def _encode_ld2450_locked(self) -> bytes:
+        scatterers = self._body_scatterers_locked()
+        slots: list[tuple[int, int, int, int]] = []
+        for _tid, bx, by, _bz, bvx, bvy, rcs, is_clutter in scatterers:
+            if is_clutter or len(slots) >= 3:
+                continue
+            r_m = math.hypot(bx, by)
+            if r_m < 0.1 or r_m > self._range_max:
+                continue
+            if self._effective_energy_locked(r_m, rcs, False) < 0.08:
+                continue
+            radial_out = (bvx * bx + bvy * by) / r_m
+            speed_cms = int(round(-radial_out * 100.0))
+            slots.append((int(round(bx * 1000.0)), int(round(by * 1000.0)), speed_cms, 300))
+        return encode_ld2450_frame(slots)
+
+    def _encode_ld19_locked(self) -> bytes:
+        scatterers = self._body_scatterers_locked()
+        circles = [
+            (bx, by, 0.35)
+            for _tid, bx, by, _bz, _bvx, _bvy, _rcs, _ic in scatterers
+            if math.hypot(bx, by) <= self._range_max
+        ]
+        ts_ms = int(self._sim_ts * 1000.0) & 0xFFFFFFFF
+        packets: list[bytes] = []
+        base_az = (self._ld19_az_deg - 36.0) % 360.0
+        for sector in range(3):
+            start_deg = (base_az + sector * 12.0) % 360.0
+            end_deg = (start_deg + 11.0) % 360.0
+            ranges_m: list[float] = []
+            for i in range(12):
+                ang_rad = math.radians((start_deg + i) % 360.0)
+                sin_a, cos_a = math.sin(ang_rad), math.cos(ang_rad)
+                best_r = self._range_max
+                if cos_a > 0.1:
+                    wall_r = 5.5 / cos_a
+                    if 0.1 < wall_r < best_r:
+                        best_r = wall_r
+                for cx, cy, rad in circles:
+                    hit = _ray_circle_hit(sin_a, cos_a, cx, cy, rad)
+                    if hit is not None and hit < best_r:
+                        best_r = hit
+                ranges_m.append(best_r)
+            packets.append(encode_ld19_packet(start_deg, end_deg, ranges_m, speed_dps=2160, ts_ms=ts_ms))
+        return b"".join(packets)
+
+    def _encode_mcu_servo_locked(self) -> bytes:
+        true_az = self._servo_az_deg
+        reported_az = true_az - self.backlash_deg if self._servo_dir < 0 else true_az
+        ts_ms = int(self._sim_ts * 1000.0) & 0xFFFFFFFF
+
+        samples: list[tuple[float, float]] = []
+        for _tid, bx, by, _bz, _bvx, _bvy, rcs, is_clutter in self._body_scatterers_locked():
+            r_m = math.hypot(bx, by)
+            if r_m < 0.1 or r_m > self._range_max:
+                continue
+            az = math.degrees(math.atan2(bx, by))
+            d_az = abs((az - true_az + 180.0) % 360.0 - 180.0)
+            if d_az > 6.0:
+                continue
+            beam_gain = math.exp(-0.5 * (d_az / 2.5) ** 2)
+            energy = self._effective_energy_locked(r_m, rcs, is_clutter) * beam_gain
+            if energy >= 0.02:
+                samples.append((r_m, min(1.0, energy)))
+
+        samples.sort(key=lambda item: item[0])
+        return encode_mcu_polar_frame(ts_ms, reported_az, self._servo_dir, samples[:255])
+
+    def _encode_mcu_car_locked(self) -> bytes:
+        polar = self._encode_mcu_servo_locked()
+        ts_ms = int(self._sim_ts * 1000.0) & 0xFFFFFFFF
+        pose = encode_car_pose_frame(
+            ts_ms,
+            self._carrier_x,
+            self._carrier_y,
+            self._carrier_yaw_deg,
+            self._carrier_vx,
+            self._carrier_vy,
+        )
+        return polar + pose
+
+    def _split_chunks(self, payload: bytes) -> list[bytes]:
+        if not self.chunk_jitter or len(payload) <= 4:
+            return [payload]
+        chunks: list[bytes] = []
+        off = 0
+        while off < len(payload):
+            step = self._rng.randint(2, max(2, min(11, len(payload) - off)))
+            chunks.append(payload[off: off + step])
+            off += step
+        return chunks
+
+    def _transmit_payload(self, payload: bytes) -> bool:
+        chunks = self._split_chunks(payload)
+        sent_any = False
+
+        if self.transport == "tcp":
+            clients = list(self._tcp_clients.keys())
+            if not clients:
+                return False
+            for sock in clients:
+                try:
+                    for part in chunks:
+                        sock.sendall(part)
+                        if len(chunks) > 1:
+                            time.sleep(0.0005)
+                    sent_any = True
+                except OSError:
+                    self._drop_tcp_client(sock)
+            return sent_any
+
+        if self.transport == "udp":
+            if self._udp_sock is None or not self._udp_peers:
+                return False
+            for peer in list(self._udp_peers):
+                try:
+                    for part in chunks:
+                        self._udp_sock.sendto(part, peer)
+                    sent_any = True
+                except OSError as exc:
+                    LOG.debug("UDP sendto %s failed: %s", peer, exc)
+            return sent_any
+
+        if self._serial_dev is not None:
+            try:
+                for part in chunks:
+                    self._serial_dev.write(part)
+                    if len(chunks) > 1:
+                        time.sleep(0.0005)
+                self._serial_dev.flush()
+                return True
+            except OSError as exc:
+                LOG.warning("Serial write failed: %s", exc)
+                return False
+        return False
+
+
+_PROTOCOL_ENCODERS: dict[str, Callable[[HardwareSimServer], bytes]] = {
+    "ti_mmwave": HardwareSimServer._encode_ti_mmwave_locked,
+    "ld2450": HardwareSimServer._encode_ld2450_locked,
+    "ld19": HardwareSimServer._encode_ld19_locked,
+    "mcu_servo": HardwareSimServer._encode_mcu_servo_locked,
+    "mcu_car": HardwareSimServer._encode_mcu_car_locked,
+}
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Lookout 独立外部虚拟硬件与场景发包台")
+    p.add_argument("--protocol", default="mcu_servo", choices=sorted(_PROTOCOL_ENCODERS))
+    p.add_argument("--transport", default="tcp", choices=list(_SUPPORTED_TRANSPORTS))
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=9100)
+    p.add_argument("--rate", type=float, default=20.0, dest="rate_hz")
+    p.add_argument("--backlash-deg", type=float, default=0.0)
+    p.add_argument("--car-speed", type=float, default=0.0)
+    p.add_argument("--replay", default=None, dest="replay_file")
+    p.add_argument("--drop-rate", type=float, default=0.0)
+    p.add_argument("--chunk-jitter", action="store_true")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError) as exc:
+                LOG.debug("Stream reconfigure skipped: %s", exc)
+
+    args = _build_arg_parser().parse_args(argv)
+    srv = HardwareSimServer(
+        protocol=args.protocol,
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        rate_hz=args.rate_hz,
+        chunk_jitter=args.chunk_jitter,
+        drop_rate=args.drop_rate,
+        backlash_deg=args.backlash_deg,
+        car_speed=args.car_speed,
+        replay_file=args.replay_file,
+    )
+    stop_flag = threading.Event()
+
+    def _on_signal(_signum, _frame) -> None:
+        stop_flag.set()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+
+    srv.start()
+    ep = f"{args.transport}://{args.host}:{srv.bound_port}" if args.transport != "serial" else f"serial://{args.host}"
+    print(f"LISTENING {ep} protocol={args.protocol}", flush=True)
+    try:
+        while not stop_flag.is_set():
+            stop_flag.wait(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
