@@ -8,6 +8,7 @@
     .venv\\Scripts\\python.exe tools\\capture_check.py
     .venv\\Scripts\\python.exe tools\\capture_check.py data\\capture.bin --driver ldlidar --min-frames 5
     .venv\\Scripts\\python.exe tools\\capture_check.py data\\session.rad --min-frames 10 --min-peak 0.2
+    .venv\\Scripts\\python.exe tools\\capture_check.py --import-bin data\\raw.dat --driver ti_mmwave
 """
 from __future__ import annotations
 
@@ -47,6 +48,8 @@ class CaptureStats:
     targets: int
     good: int
     bad: int
+    has_scan: bool = False
+    has_3d: bool = False
 
 
 def _check_rad(path: Path) -> CaptureStats:
@@ -73,6 +76,7 @@ def _check_rad(path: Path) -> CaptureStats:
     caps = drv.resolve_capabilities()
     replayed = 0
     total_targets = 0
+    has_3d = False
     try:
         for _ in range(len(archived) * 5 + 20):
             try:
@@ -84,6 +88,8 @@ def _check_rad(path: Path) -> CaptureStats:
             replayed += 1
             norm = pipeline.normalize(frame, caps)
             total_targets += len(norm.targets)
+            if any(abs(t.z) > 1e-3 for t in norm.targets):
+                has_3d = True
     finally:
         drv.close()
 
@@ -100,6 +106,8 @@ def _check_rad(path: Path) -> CaptureStats:
         targets=total_targets,
         good=replayed,
         bad=0,
+        has_scan=peak > 0.0,
+        has_3d=has_3d,
     )
 
 
@@ -119,6 +127,9 @@ def _check_bin(path: Path, driver_id: str, chunk: int = 256) -> CaptureStats:
     total_targets = 0
     last_good = 0
     last_bad = 0
+    has_raw_scan = False
+    has_3d = False
+    sleep_s = 0.002 if chunk < 64 else 0.01
     deadline = time.monotonic() + 10.0
 
     try:
@@ -129,17 +140,28 @@ def _check_bin(path: Path, driver_id: str, chunk: int = 256) -> CaptureStats:
                 break
             if frame is None:
                 # 旋转激光驱动内部按 1/_rate 节流，短暂让出时间即可继续吐帧
-                time.sleep(0.01)
+                time.sleep(sleep_s)
                 continue
+            if frame.has_scan and frame.scan is not None and float(frame.scan.max()) > 0.0:
+                has_raw_scan = True
             norm = pipeline.normalize(frame, caps)
             frames += 1
             if norm.scan is not None and norm.scan.size:
                 peak = max(peak, float(norm.scan.max()))
             total_targets += len(norm.targets)
-            if "good" in norm.meta:
-                last_good = int(norm.meta["good"])
-            if "bad" in norm.meta:
-                last_bad = int(norm.meta["bad"])
+            if any(abs(t.z) > 1e-3 for t in norm.targets):
+                has_3d = True
+            for meta in (norm.meta, frame.meta):
+                if not meta:
+                    continue
+                if "good" in meta:
+                    last_good = int(meta["good"])
+                elif "good_frames" in meta:
+                    last_good = int(meta["good_frames"])
+                if "bad" in meta:
+                    last_bad = int(meta["bad"])
+                elif "bad_frames" in meta:
+                    last_bad = int(meta["bad_frames"])
     finally:
         drv.close()
 
@@ -152,6 +174,8 @@ def _check_bin(path: Path, driver_id: str, chunk: int = 256) -> CaptureStats:
         targets=total_targets,
         good=last_good or frames,
         bad=last_bad,
+        has_scan=has_raw_scan,
+        has_3d=has_3d,
     )
 
 
@@ -165,7 +189,10 @@ def verify_capture(
     min_peak: float = 0.0,
     min_targets: int = 0,
     expected_bad: int | None = None,
+    min_bad: int | None = None,
     max_bad_ratio: float | None = None,
+    require_scan: bool = False,
+    require_3d: bool = False,
     enforce_size_limit: bool = False,
 ) -> CaptureStats:
     """校验单个录制文件并按断言阈值检查。"""
@@ -195,6 +222,8 @@ def verify_capture(
         raise AssertionError(f"{path.name}: 目标数 {stats.targets} < 最小要求 {min_targets}")
     if expected_bad is not None and stats.bad != expected_bad:
         raise AssertionError(f"{path.name}: CRC/错帧拒绝数 {stats.bad} != 期望 {expected_bad}")
+    if min_bad is not None and stats.bad < min_bad:
+        raise AssertionError(f"{path.name}: CRC/错帧拒绝数 {stats.bad} < 最小要求 {min_bad}")
     if max_bad_ratio is not None:
         total = max(1, stats.good + stats.bad)
         ratio = stats.bad / total
@@ -202,7 +231,16 @@ def verify_capture(
             raise AssertionError(
                 f"{path.name}: 坏帧率 {ratio:.3f} > 上限 {max_bad_ratio:.3f}"
             )
+    if require_scan and not stats.has_scan:
+        raise AssertionError(
+            f"{path.name}: 未检测到有效原生 scan 矩阵（has_scan={stats.has_scan}, peak={stats.peak:.3f}）"
+        )
+    if require_3d and not stats.has_3d:
+        raise AssertionError(f"{path.name}: 未检测到三维目标（需至少 1 个 |z| > 1e-3 目标）")
     return stats
+
+
+check_capture = verify_capture
 
 
 def verify_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> list[CaptureStats]:
@@ -225,7 +263,10 @@ def verify_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> list[CaptureStats
             min_peak=float(item.get("min_peak", 0.0)),
             min_targets=int(item.get("min_targets", 0)),
             expected_bad=item.get("expected_bad"),
+            min_bad=item.get("min_bad"),
             max_bad_ratio=item.get("max_bad_ratio"),
+            require_scan=bool(item.get("require_scan", False)),
+            require_3d=bool(item.get("require_3d", False)),
             enforce_size_limit=True,
         )
         results.append(stats)
@@ -238,29 +279,64 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST), help="夹具 manifest.json 路径")
     parser.add_argument("--driver", default="", help=".bin 文件对应的驱动 ID")
     parser.add_argument("--chunk", type=int, default=256, help="file:// 每次读取字节数")
-    parser.add_argument("--min-frames", type=int, default=1, help="最少期望帧数")
+    parser.add_argument("--min-frames", type=int, default=None, help="最少期望帧数")
     parser.add_argument("--max-frames", type=int, default=None, help="最多允许帧数")
     parser.add_argument("--min-peak", type=float, default=0.0, help="最小期望峰值强度")
     parser.add_argument("--min-targets", type=int, default=0, help="最少期望累计目标数")
     parser.add_argument("--expected-bad", type=int, default=None, help="精确期望的坏帧/CRC 拒绝数")
+    parser.add_argument("--min-bad", type=int, default=None, help="最少期望的坏帧/重同步拒绝数")
     parser.add_argument("--max-bad-ratio", type=float, default=None, help="允许的最大坏帧率 (0~1)")
+    parser.add_argument("--require-scan", action="store_true", help="要求至少一帧原生 scan 矩阵且峰值 > 0")
+    parser.add_argument("--require-3d", action="store_true", help="要求至少检出一个 |z| > 1e-3 的三维目标")
+    parser.add_argument("--import-bin", default="", help="外部 .bin/.dat 原始抓包文件路径，一键喂给驱动体检")
     args = parser.parse_args(argv)
+
+    if args.import_bin:
+        src = Path(args.import_bin)
+        if not src.exists():
+            raise FileNotFoundError(f"录制文件不存在：{src}")
+        if src.suffix.lower() != ".rad" and not args.driver:
+            parser.error("--import-bin 导入外部 .bin/.dat 文件时必须同时指定 --driver <did>")
+        st = verify_capture(
+            src,
+            driver=args.driver,
+            chunk=args.chunk,
+            min_frames=0 if args.min_frames is None else args.min_frames,
+            max_frames=args.max_frames,
+            min_peak=args.min_peak,
+            min_targets=args.min_targets,
+            expected_bad=args.expected_bad,
+            min_bad=args.min_bad,
+            max_bad_ratio=args.max_bad_ratio,
+            require_scan=args.require_scan,
+            require_3d=args.require_3d,
+        )
+        print(
+            f"[import-bin] {st.path.name} ({st.driver}) · frames={st.frames} · "
+            f"peak={st.peak:.3f} · targets={st.targets} · good/bad={st.good}/{st.bad} · "
+            f"scan={'yes' if st.has_scan else 'no'} · 3d={'yes' if st.has_3d else 'no'}"
+        )
+        return 0
 
     if args.file:
         st = verify_capture(
             Path(args.file),
             driver=args.driver,
             chunk=args.chunk,
-            min_frames=args.min_frames,
+            min_frames=1 if args.min_frames is None else args.min_frames,
             max_frames=args.max_frames,
             min_peak=args.min_peak,
             min_targets=args.min_targets,
             expected_bad=args.expected_bad,
+            min_bad=args.min_bad,
             max_bad_ratio=args.max_bad_ratio,
+            require_scan=args.require_scan,
+            require_3d=args.require_3d,
         )
         print(
             f"[ok] {st.path.name} ({st.driver}) · 帧={st.frames} · "
-            f"峰值={st.peak:.2f} · 目标={st.targets} · 好/坏={st.good}/{st.bad}"
+            f"峰值={st.peak:.2f} · 目标={st.targets} · 好/坏={st.good}/{st.bad} · "
+            f"scan={'yes' if st.has_scan else 'no'} · 3d={'yes' if st.has_3d else 'no'}"
         )
         return 0
 

@@ -2881,6 +2881,140 @@ def test_hardware_sim_tcp_roundtrip() -> None:
     ok("外部虚拟硬件发包台：TCP/UDP 收发 / backlash 滞后 / 多协议 / 空回放拦截 / 子进程超时防护")
 
 
+def test_complex_icd_resync_fixtures() -> None:
+    """复杂 ICD 抓包语料与 capture_check 强断言（min_bad / require_scan / require_3d / --import-bin）。"""
+    import importlib.util
+    import io
+    import struct
+    from contextlib import redirect_stdout
+
+    from radarscope.core.custom_proto import _crc16_modbus
+    from radarscope.core.wire_encoders import encode_ti_tlv_packet
+
+    fixtures_dir = Path(__file__).resolve().parent / "fixtures"
+    cap_path = Path(__file__).resolve().parents[1] / "tools" / "capture_check.py"
+    spec = importlib.util.spec_from_file_location("capture_check", cap_path)
+    assert spec is not None and spec.loader is not None
+    cap = importlib.util.module_from_spec(spec)
+    sys.modules["capture_check"] = cap
+    spec.loader.exec_module(cap)
+
+    # 1. capture_check 的 min_bad / require_scan / require_3d 校验逻辑单测
+    st_scan = cap.verify_capture(
+        fixtures_dir / "ld2410_sample.bin",
+        driver="ld2410",
+        chunk=24,
+        min_frames=5,
+        require_scan=True,
+    )
+    assert st_scan.has_scan and st_scan.peak > 0.0
+
+    # ld2450 仅输出二维目标无原生 scan，require_scan=True 与 require_3d=True 均必须拒绝
+    for kw in ({"require_scan": True}, {"require_3d": True}):
+        try:
+            cap.verify_capture(
+                fixtures_dir / "ld2450_sample.bin",
+                driver="ld2450",
+                chunk=24,
+                min_frames=5,
+                **kw,
+            )
+            raise AssertionError(f"ld2450_sample.bin 不应通过 {kw}")
+        except AssertionError:
+            pass
+
+    # min_bad 拒绝断言：正常无坏帧包不应通过 min_bad=1
+    try:
+        cap.verify_capture(
+            fixtures_dir / "ld2410_sample.bin",
+            driver="ld2410",
+            chunk=24,
+            min_frames=5,
+            min_bad=1,
+        )
+        raise AssertionError("无错帧样本不应通过 min_bad=1")
+    except AssertionError:
+        pass
+
+    # require_3d 正向断言：带 Z != 0 目标的 TI TLV 报文应通过 require_3d=True
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        bin_3d = Path(td) / "ti_3d_tmp.bin"
+        pkt_3d = encode_ti_tlv_packet(
+            frame_no=1,
+            points=[(1.2, 4.5, 1.8, -0.4, 24.0)],
+            tracks=[(101, 1.2, 4.5, 1.8, 0.1, -0.4, 0.05)],
+            include_compressed=False,
+        )
+        bin_3d.write_bytes(b"\x02\x01\x99\xff" + pkt_3d)
+        st_3d = cap.verify_capture(
+            bin_3d,
+            driver="ti_mmwave",
+            chunk=17,
+            min_frames=1,
+            min_bad=1,
+            require_3d=True,
+        )
+        assert st_3d.has_3d and st_3d.bad >= 1
+
+    # 2. ti_tlv_1020_sample.bin：前置脏字节 + 标准 TLV 1/7/1010 + TLV 1020/2 + 尾部截断半帧
+    ti_bin = fixtures_dir / "ti_tlv_1020_sample.bin"
+    assert ti_bin.exists(), f"缺少夹具 {ti_bin}"
+    assert ti_bin.stat().st_size < 20 * 1024, f"ti_tlv_1020_sample.bin 超出 20KB：{ti_bin.stat().st_size}"
+    raw_ti = ti_bin.read_bytes()
+    assert raw_ti.startswith(b"\x02\x01\x99\xff"), "ti_tlv_1020_sample.bin 应以前置半个假魔数碎片开头"
+    st_ti = cap.verify_capture(
+        ti_bin,
+        driver="ti_mmwave",
+        chunk=17,
+        min_frames=3,
+        min_targets=2,
+        min_bad=1,
+    )
+    assert st_ti.frames == 3, f"ti_tlv_1020_sample.bin 应解出 3 帧完整报文，实际 {st_ti.frames}"
+    assert st_ti.bad >= 1, f"ti_tlv_1020_sample.bin 应触发重同步 bad>=1，实际 {st_ti.bad}"
+
+    # 3. --import-bin <src_bin> --driver <did> CLI 一键体检模式
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cap.main(["--import-bin", str(ti_bin), "--driver", "ti_mmwave", "--chunk", "17"])
+    out_txt = buf.getvalue()
+    assert rc == 0, f"--import-bin 返回非零：{rc}"
+    for token in ("frames=3", "targets=", "bad=", "scan=", "3d="):
+        assert token in out_txt, f"--import-bin 输出缺少 {token}：{out_txt!r}"
+
+    # 4. mcu_servo_backlash_sample.bin：前置噪声 + AA 55 FF 7F 超长假帧头 + 正反扫掠 + 位姿 + 粘包
+    mcu_bin = fixtures_dir / "mcu_servo_backlash_sample.bin"
+    assert mcu_bin.exists(), f"缺少夹具 {mcu_bin}"
+    assert mcu_bin.stat().st_size < 20 * 1024, f"mcu_servo_backlash_sample.bin 超出 20KB：{mcu_bin.stat().st_size}"
+    raw_mcu = mcu_bin.read_bytes()
+    assert b"\xaa\x55\xff\x7f" in raw_mcu, "mcu_servo_backlash_sample.bin 应含 AA 55 FF 7F 超长假帧头"
+
+    dec = StreamDecoder(FrameSpec(header=b"\xaa\x55", length_size=2))
+    frames: list[bytes] = []
+    for off in range(0, len(raw_mcu), 11):
+        frames.extend(dec.feed(raw_mcu[off: off + 11]))
+
+    assert dec.resync_count >= 1, f"应触发重同步 resync_count>=1，实际 {dec.resync_count}"
+    assert len(frames) >= 6, f"应解出全部合法 MCU 帧（>=6），实际 {len(frames)}"
+
+    msg_types: list[int] = []
+    polar_dirs: set[int] = set()
+    for pkt in frames:
+        assert len(pkt) >= 7 and pkt.startswith(b"\xaa\x55")
+        want_crc = struct.unpack_from("<H", pkt, len(pkt) - 2)[0]
+        got_crc = _crc16_modbus(pkt[:-2])
+        assert got_crc == want_crc, f"CRC16 校验失败：got={got_crc:#06x} want={want_crc:#06x}"
+        mtype = pkt[4]
+        msg_types.append(mtype)
+        if mtype == 0x01:
+            _ts_ms, _az_cdeg, direction, _cnt = struct.unpack_from("<IibB", pkt, 5)
+            polar_dirs.add(direction)
+
+    assert 0x01 in msg_types and 0x02 in msg_types, f"应同时包含 0x01 极坐标帧与 0x02 位姿帧：{msg_types}"
+    assert 1 in polar_dirs and -1 in polar_dirs, f"应包含正/反扫掠方向 (+1 / -1)，实际 {polar_dirs}"
+    ok("复杂 ICD 抓包与重同步回归：ti_tlv_1020 / mcu_servo_backlash / capture_check 强断言")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -2905,7 +3039,7 @@ def main() -> int:
                test_digital_twins_and_ew_battlefields, test_universal_protocol_and_history_db,
                test_phase0_foundation_hardening, test_g1_protocols_and_g2_eval,
                test_h1_h2_i1_runtime_and_geodesy, test_wire_encoders_icd,
-               test_hardware_sim_tcp_roundtrip):
+               test_hardware_sim_tcp_roundtrip, test_complex_icd_resync_fixtures):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

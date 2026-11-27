@@ -38,5 +38,14 @@
     "max_frames": 5,
     "min_peak": 0.7,
     "min_targets": 10
+  },
+  {
+    "file": "ti_tlv_1020_sample.bin",
+    "driver": "ti_mmwave",
+    "chunk": 17,
+    "min_frames": 3,
+    "min_peak": 0.5,
+    "min_targets": 2,
+    "min_bad": 1
   }
 ]
