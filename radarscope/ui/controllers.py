@@ -125,7 +125,8 @@ class ReaderThread(QThread):
 
     def __init__(self, driver, parent=None, caps=None,
                  thresh_getter=None, cfar_getter=None, stall_timeout_s: float = 0.0,
-                 post_processor=None, calib_getter=None, control_getter=None):
+                 post_processor=None, calib_getter=None, control_getter=None,
+                 pose_getter=None):
         super().__init__(parent)
         self.driver = driver
         self._caps = caps
@@ -135,6 +136,7 @@ class ReaderThread(QThread):
         self._post_processor = post_processor
         self._calib_getter = calib_getter
         self._control_getter = control_getter
+        self._pose_getter = pose_getter
         self._alive = True
 
     def stop(self) -> None:
@@ -153,9 +155,12 @@ class ReaderThread(QThread):
                 last_rx = time.monotonic()
                 if self._caps is not None:
                     try:
-                        calib_val, world_flag = (
-                            self._calib_getter() if self._calib_getter is not None else (None, False)
-                        )
+                        calib_res = self._calib_getter() if self._calib_getter is not None else (None, False)
+                        if isinstance(calib_res, tuple) and len(calib_res) == 3:
+                            calib_val, pose_val, world_flag = calib_res
+                        else:
+                            calib_val, world_flag = calib_res
+                            pose_val = self._pose_getter() if self._pose_getter is not None else None
                         gain_val, stc_val, ftc_val = (
                             self._control_getter() if self._control_getter is not None else (1.0, 0.0, 0.0)
                         )
@@ -165,6 +170,7 @@ class ReaderThread(QThread):
                             threshold=float(self._thresh_getter()),
                             cfar_mode=str(self._cfar_getter()),
                             calib=calib_val,
+                            pose=pose_val,
                             world_frame=bool(world_flag),
                             gain=float(gain_val),
                             stc=float(stc_val),
@@ -353,6 +359,10 @@ class ConnectionController:
         caps = drv.resolve_capabilities()
         self._apply_caps(caps)
         self._reconnect_try = 0
+        if hasattr(self, "_sync_video_control_on_connect"):
+            self._sync_video_control_on_connect()
+        elif hasattr(self, "_update_status_telemetry"):
+            self._update_status_telemetry()
 
         self.store.start_session(did, endpoint, caps)
         if self.btn_rec.isChecked():
@@ -373,12 +383,13 @@ class ConnectionController:
         self.reader = ReaderThread(
             self.driver, self,
             caps=self.caps,
-            thresh_getter=lambda: self._thresh,
-            cfar_getter=lambda: getattr(self, "_cfar_mode", "auto"),
+            thresh_getter=getattr(self, "_get_thresh", lambda: self._thresh),
+            cfar_getter=getattr(self, "_get_cfar_mode", lambda: getattr(self, "_cfar_mode", "auto")),
             stall_timeout_s=5.0 if is_live_hw else 0.0,
             post_processor=getattr(self, "_process_frame_bg", None),
-            calib_getter=getattr(self, "_get_calib_and_world", None),
-            control_getter=getattr(self, "_get_video_control", None),
+            calib_getter=getattr(self, "_get_calib_pose_and_world", getattr(self, "_get_calib_and_world", None)),
+            pose_getter=getattr(self, "_get_carrier_pose", None),
+            control_getter=getattr(self, "_get_sw_video_control", getattr(self, "_get_video_control", None)),
         )
         self.reader.frameReady.connect(self._on_frame)
         self.reader.failed.connect(self._on_failed)
@@ -420,6 +431,8 @@ class ConnectionController:
         self._want_connect = False
         self._reconnect_seq = getattr(self, "_reconnect_seq", 0) + 1
         self._teardown_reader()
+        if hasattr(self, "_reset_hw_video_state"):
+            self._reset_hw_video_state()
         if self.store.session_id is not None:
             self.store.end_session(reason)
         self.btn_conn.setText("连接")
@@ -435,6 +448,8 @@ class ConnectionController:
     def _on_failed(self, msg: str) -> None:
         simulated = bool(getattr(self.driver, "simulated", False))
         self._teardown_reader()
+        if hasattr(self, "_reset_hw_video_state"):
+            self._reset_hw_video_state()
         if self.store.session_id is not None:
             self.store.end_session(f"中断：{msg}")
         self._log_level("crit", f"数据中断：{msg}")

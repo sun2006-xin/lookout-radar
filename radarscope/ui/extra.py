@@ -15,17 +15,26 @@ from ..core.maptiles import PROVIDERS, geolocate_ip
 
 
 class ControlDialog(QDialog):
-    """增益 / STC / FTC 下发。
+    """增益 / STC / FTC 控制弹窗。
 
-    关键设计：**如果驱动不支持，就把控件全置灰并写明原因**。
-    让用户看得见"这台设备不支持"，比给一个按了没反应的滑块诚实得多。
+    关键设计：
+    - 若设备支持下行控制（``supported=True``），参数实时下发至设备/仿真台，上位机不再重复叠加软件调理；
+    - 若未连接设备或当前设备仅支持只读协议（``supported=False``），仍允许调整参数，并诚实提示仅在上位机执行本地软件物理后处理。
     """
 
-    def __init__(self, supported: bool, state: dict | None = None, parent=None):
+    def __init__(self, supported: bool, state: dict | None = None, parent=None,
+                 connected: bool | None = None):
         super().__init__(parent)
         self.setWindowTitle("设备控制")
         self.resize(420, 260)
         state = state or {}
+        if connected is None:
+            if supported:
+                connected = True
+            elif parent is not None and hasattr(parent, "driver"):
+                connected = getattr(parent, "driver", None) is not None
+            else:
+                connected = True
         form = QFormLayout()
 
         self.sp_gain = QDoubleSpinBox()
@@ -52,11 +61,14 @@ class ControlDialog(QDialog):
         self.lbl.setWordWrap(True)
         self.lbl.setStyleSheet("color:#8FA396;font-size:12px;")
         if supported:
-            self.lbl.setText("这些参数会下发到设备并同步作用于上位机物理信号调理。"
+            self.lbl.setText("这些参数会下发到设备执行（上位机不重复叠加软件调理）。\n"
                              "STC 压制近处强杂波，FTC 抑制平缓雨雪/噪声背景。")
+        elif not connected:
+            self.lbl.setText("⚠ 当前尚未连接雷达设备。\n"
+                             "确定后将预设参数，并在上位机仅软件物理后处理链路生效 (Gain / STC / FTC)。")
         else:
             self.lbl.setText("⚠ 当前设备不支持硬件下行控制（协议只读）。\n"
-                             "确定后将启用上位机物理级信号调理 (Gain / STC / FTC)，\n"
+                             "确定后将仅在上位机启用本地软件物理后处理 (Gain / STC / FTC)，\n"
                              "可实时压制近距杂波与平缓背景。")
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

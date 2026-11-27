@@ -3762,9 +3762,12 @@ def test_ppi_persistence_trails_and_stc() -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from math import log
     from pathlib import Path
-    from PyQt5.QtWidgets import QApplication
+    from PyQt5.QtWidgets import QApplication, QDialog, QDialogButtonBox
     from radarscope.core.calibration import CarrierPose, SweepCalib
     from radarscope.core.model import Capabilities, RadarFrame, Target
+    from radarscope.ui.controllers import ReaderThread
+    from radarscope.ui.extra import ControlDialog
+    import radarscope.ui.mainwindow as mw_mod
     from radarscope.ui.mainwindow import MainWindow
     from radarscope.ui.ppi import PPIWidget
 
@@ -3797,7 +3800,7 @@ def test_ppi_persistence_trails_and_stc() -> None:
         f"FTC=0.8 应保留脉冲目标峰：{peak_after:.3f} vs bg {bg_after:.3f}"
     )
 
-    # 2. pipeline.normalize(..., cfar_mode="auto", stc=0.5) 产出 frame.meta["cfar_envelope"]
+    # 2. pipeline.normalize(..., cfar_mode="auto", stc=0.5) 产出 frame.meta["cfar_envelope"] 且 STC 压制近距后正确检出远距目标
     caps = Capabilities(
         name="CondTest", form="sector", has_scan=True, has_azimuth=True,
         az_fov=120.0, range_min=0.5, range_max=50.0,
@@ -3815,10 +3818,19 @@ def test_ppi_persistence_trails_and_stc() -> None:
     env = out.meta.get("cfar_envelope")
     assert env is not None and len(env) == 64, f"normalize 应产出 1D cfar_envelope: {type(env)}"
     assert np.all(np.isfinite(env)) and np.all(np.asarray(env) >= 0.0)
+    assert out.targets, "STC 压制近距后 out.targets 应检出远距目标"
+    assert any(abs(t.rng - float(r_ax[48])) < 3.0 and t.snr > 0.7 for t in out.targets), (
+        f"应检出 r={r_ax[48]:.1f}m 处的远距真目标: {out.targets}"
+    )
+    assert all(t.rng > float(r_ax[6]) for t in out.targets), (
+        f"近距杂波应被 STC 压制而不产生虚警: {out.targets}"
+    )
 
     # 3. PPIWidget 物理余晖、True/Relative 尾迹、防区自动起批与载体 World/Body 稳态渲染
     _app = QApplication.instance() or QApplication([])
     ppi = PPIWidget()
+    assert abs(ppi._persistence_sec - 1.1) < 1e-6, "PPIWidget 默认半衰期应与菜单标准余晖 1.1s 一致"
+    assert abs(ppi.tau - (1.1 / log(2.0))) < 1e-4, "PPIWidget 默认 tau 应等于 1.1 / ln(2)"
     ppi.resize(400, 400)
     ppi.set_capabilities(caps)
     ppi.set_persistence_seconds(2.0)
@@ -3834,9 +3846,14 @@ def test_ppi_persistence_trails_and_stc() -> None:
     peak2 = float(ppi._cflat.max())
     assert peak1 > 0.8 and abs(peak2 / peak1 - 0.5) < 0.08, f"2.0s 半衰期衰减应≈0.5: {peak2:.3f}/{peak1:.3f}"
 
-    # 防区自动起批属性高亮 + True / Relative 尾迹切换 + set_carrier_state
+    # 防区自动起批属性高亮（含 poly_zone auto_acquire） + True / Relative 尾迹切换 + set_carrier_state 清理边界
     ppi.show_zones = True
-    ppi.set_alarm_zones([(5.0, 15.0, 4.0, "warn", "gz1", True)])
+    ppi.set_alarm_zones(
+        [(5.0, 15.0, 4.0, "warn", "gz1", True)],
+        poly_zones=[([(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)], "crit", "pz_acq", True)],
+    )
+    assert ppi._point_in_auto_acq_zone(15.0, 15.0) is True, "poly_zone auto_acquire 应命中多边形内部目标"
+    assert ppi._point_in_auto_acq_zone(30.0, 30.0) is False, "poly_zone 外部不应误触发自动起批"
     pose = CarrierPose(ts=4.0, x=1.0, y=2.0, yaw_deg=35.0, vx=0.0, vy=1.5)
     ppi.set_carrier_state(pose, world_frame=False)
     pm_body = ppi.grab().toImage()
@@ -3845,27 +3862,70 @@ def test_ppi_persistence_trails_and_stc() -> None:
     ppi.set_carrier_state(pose, world_frame=True, trail_xy=[(0.0, 0.0), (1.0, 2.0)])
     ppi.push_frame(
         RadarFrame(timestamp=4.0, scan=sc_imp, az_axis=az24, r_axis=r_ax),
-        [Target(x=2.0, y=12.0, tid=1, snr=0.9)],
+        [Target(x=2.0, y=12.0, tid=1, snr=0.9), Target(x=15.0, y=15.0, tid=2, snr=0.85)],
     )
     pose2 = CarrierPose(ts=4.2, x=4.0, y=6.0, yaw_deg=35.0, vx=0.0, vy=1.5)
     ppi.set_carrier_state(pose2, world_frame=True)
     ppi.push_frame(
         RadarFrame(timestamp=4.2, scan=sc_imp, az_axis=az24, r_axis=r_ax),
-        [Target(x=2.5, y=13.0, tid=1, snr=0.9)],
+        [Target(x=2.5, y=13.0, tid=1, snr=0.9), Target(x=15.2, y=15.3, tid=2, snr=0.85)],
     )
+    assert ppi._trails and ppi._carrier_trail
     pm_world = ppi.grab().toImage()
     assert pm_world != pm_body, "WORLD FRAME 与 BODY FRAME / 轨迹渲染应产生明显视觉差异"
     ppi.set_trail_mode("relative")
     pm_rel = ppi.grab().toImage()
     assert not pm_rel.isNull() and pm_rel != pm_world, "True / Relative 尾迹切换应产生差异"
+
+    # 切回 BODY FRAME 时应清理混合坐标系的旧 _carrier_trail / _trails
+    ppi.set_carrier_state(pose2, world_frame=False)
+    assert not ppi._carrier_trail and not ppi._trails and not ppi._rel_trails, (
+        "切换 world_frame=False 时应清理混合坐标系的旧轨迹与航迹尾迹"
+    )
     ppi.close()
 
-    # 4. MainWindow 双向 STC/FTC 联动：ControlDialog/set_video_control -> driver.set_control + _process_frame_bg
+    # 4. ControlDialog 校验（supported=False / connected=False / supported=True）
+    dlg_unsup = ControlDialog(False, {"gain": 1.4, "stc": 0.3, "ftc": 0.1}, connected=True)
+    assert dlg_unsup.sp_gain.isEnabled() and dlg_unsup.sp_stc.isEnabled() and dlg_unsup.sp_ftc.isEnabled()
+    assert dlg_unsup.buttons.button(QDialogButtonBox.Ok).isEnabled()
+    assert "不支持" in dlg_unsup.lbl.text() and "软件" in dlg_unsup.lbl.text()
+    assert abs(dlg_unsup.values()["gain"] - 1.4) < 1e-6
+
+    dlg_unconn = ControlDialog(False, {"gain": 1.2, "stc": 0.2, "ftc": 0.0}, connected=False)
+    assert dlg_unconn.sp_gain.isEnabled() and "未连接" in dlg_unconn.lbl.text()
+
+    dlg_sup = ControlDialog(True, {"gain": 1.5, "stc": 0.4, "ftc": 0.2})
+    assert dlg_sup.sp_gain.isEnabled() and dlg_sup.buttons.button(QDialogButtonBox.Ok).isEnabled()
+    assert "下发" in dlg_sup.lbl.text() and "不重复" in dlg_sup.lbl.text()
+
+    # 5. MainWindow 双向 STC/FTC 联动：防双重调理、状态栏诚实区分、ControlDialog、真实 ReaderThread、clutter_map、ppi2
     w = MainWindow()
     w.show()
     try:
         w._apply_caps(caps)
         ctl_calls: list[dict] = []
+
+        class _FakeReadOnlyDriver:
+            id = "fake_ro"
+            label = "FakeRO"
+            supports_control = False
+
+            def describe(self) -> str:
+                return "FakeRO"
+
+        class _FakeRejectDriver:
+            id = "fake_rej"
+            label = "FakeReject"
+            supports_control = True
+
+            def set_control(self, **_kwargs) -> bool:
+                return False
+
+            def control_state(self) -> dict:
+                return {"last_cmd_status": "unsupported_param"}
+
+            def describe(self) -> str:
+                return "FakeReject"
 
         class _FakeCtlDriver:
             id = "fake_ctl"
@@ -3882,48 +3942,242 @@ def test_ppi_persistence_trails_and_stc() -> None:
             def describe(self) -> str:
                 return "FakeCtl"
 
-        w.driver = _FakeCtlDriver()
-        w.link_console.chk_world_frame.setChecked(True)
-        w.set_video_control(gain=1.3, stc=0.65, ftc=0.25)
+        # 5a. supports_control=False 驱动：走本地软件调理，状态栏显式标注“软调理(仅软件)”，日志诚实提示
+        w.driver = _FakeReadOnlyDriver()
+        w.set_video_control(gain=1.8, stc=0.6, ftc=0.2)
         _app.processEvents()
-        assert ctl_calls and abs(ctl_calls[-1]["stc"] - 0.65) < 1e-6 and abs(ctl_calls[-1]["ftc"] - 0.25) < 1e-6
-        assert "ok:stc_ftc" in w.link_console.lbl_cmd_status.text()
+        assert w._is_hw_video_active() is False
+        assert w._get_sw_video_control() == (1.8, 0.6, 0.2)
+        st_ro = w.status_link.text()
+        assert "软调理" in st_ro and "仅软件" in st_ro and "Gain:1.80" in st_ro and "STC:0.60" in st_ro, st_ro
+        assert "本地软件物理后处理" in w.log.toPlainText()
 
-        raw_bg = RadarFrame(
+        raw_ro = RadarFrame(
             timestamp=time.monotonic(),
             scan=sc_cfar.copy(),
             az_axis=az24.copy(),
             r_axis=r_ax.copy(),
+        )
+        proc_ro = w._process_frame_bg(raw_ro)
+        assert proc_ro.meta.get("_video_conditioned") is True
+        assert float(proc_ro.scan[:, :6].mean()) < float(sc_cfar[:, :6].mean())
+        # 验证 gain=1.8 != 1.0 确实作用于软件物理调理（底噪 0.03 * 1.8 提升，扣除 FTC 后远距净峰值仍保持）
+        uni_ro = np.full((24, 64), 0.25, dtype=np.float32)
+        w.set_video_control(gain=2.0, stc=0.0, ftc=0.0)
+        proc_gain_ro = w._process_frame_bg(
+            RadarFrame(timestamp=time.monotonic(), scan=uni_ro.copy(), az_axis=az24.copy(), r_axis=r_ax.copy())
+        )
+        assert np.allclose(proc_gain_ro.scan, 0.50, atol=1e-5), "supports_control=False 时 gain=2.0 应走软件放大"
+
+        # 5b. supports_control=True 但驱动拒绝参数时，回退本地软件调理
+        w.driver = _FakeRejectDriver()
+        assert w.set_video_control(gain=1.5, stc=0.4, ftc=0.1) is False
+        assert w._is_hw_video_active() is False
+        assert w._get_sw_video_control() == (1.5, 0.4, 0.1)
+        assert "软调理" in w.status_link.text()
+
+        # 5c. supports_control=True 且接受参数时：_hw_video_active=True，_get_sw_video_control() 透传 (1.0, 0.0, 0.0) 不二次叠加
+        w.driver = _FakeCtlDriver()
+        w.link_console.chk_world_frame.setChecked(True)
+        w.set_video_control(gain=2.0, stc=0.65, ftc=0.25)
+        _app.processEvents()
+        assert ctl_calls and abs(ctl_calls[-1]["gain"] - 2.0) < 1e-6 and abs(ctl_calls[-1]["stc"] - 0.65) < 1e-6
+        assert "ok:stc_ftc" in w.link_console.lbl_cmd_status.text()
+        assert w._is_hw_video_active() is True
+        assert w._get_sw_video_control() == (1.0, 0.0, 0.0), "硬件已接管时上位机软件侧必须透传 (1.0, 0.0, 0.0)"
+        st_hw = w.status_link.text()
+        assert "硬件" in st_hw and "Gain:2.00" in st_hw and "STC:0.65" in st_hw and "软调理" not in st_hw, st_hw
+
+        # 用 0.4 均匀帧验证既不二次 gain=2.0 放大到 0.8，也不二次 STC 压制
+        uni_hw = np.full((24, 64), 0.4, dtype=np.float32)
+        raw_hw = RadarFrame(
+            timestamp=time.monotonic(),
+            scan=uni_hw.copy(),
+            az_axis=az24.copy(),
+            r_axis=r_ax.copy(),
             meta={"carrier_pose": {"x": 2.0, "y": 4.0, "yaw_deg": 25.0, "vx": 0.0, "vy": 1.0}},
         )
-        proc = w._process_frame_bg(raw_bg)
-        assert "cfar_envelope" in proc.meta and len(proc.meta["cfar_envelope"]) == 64
-        w._on_frame(proc)
+        proc_hw = w._process_frame_bg(raw_hw)
+        assert not proc_hw.meta.get("_video_conditioned"), "硬件接管时不得执行软件 apply_video_conditioning"
+        assert np.allclose(proc_hw.scan, 0.4, atol=1e-5), "硬件接管时 scan 不应被二次 gain/stc 缩放"
+        w._on_frame(proc_hw)
+        _app.processEvents()
+        assert np.allclose(proc_hw.scan, 0.4, atol=1e-5), "_on_frame 兜底增益也不得对硬件接管帧二次缩放"
+
+        # 5d. MainWindow._open_control() 联调
+        orig_dlg_cls = mw_mod.ControlDialog
+        opened_args: list[tuple] = []
+
+        class _MockControlDialog(orig_dlg_cls):
+            def __init__(self, supported, state=None, parent=None, connected=None):
+                opened_args.append((supported, dict(state or {}), connected))
+                super().__init__(supported, state, parent, connected=connected)
+
+            def exec_(self):
+                self.sp_gain.setValue(1.3)
+                self.sp_stc.setValue(0.65)
+                self.sp_ftc.setValue(0.25)
+                return QDialog.Accepted
+
+        mw_mod.ControlDialog = _MockControlDialog
+        try:
+            w._open_control()
+            _app.processEvents()
+        finally:
+            mw_mod.ControlDialog = orig_dlg_cls
+        assert opened_args and opened_args[0][0] is True and opened_args[0][2] is True
+        assert abs(ctl_calls[-1]["gain"] - 1.3) < 1e-6 and abs(ctl_calls[-1]["stc"] - 0.65) < 1e-6
+
+        # 5e. 真实 _connect() / _disconnect() 连接周期：同步既有视频控制、挂接 ReaderThread 锁保护 getter、断开重置标志
+        w.driver = None
+        w._reset_hw_video_state()
+        assert w._is_hw_video_active() is False
+        assert "软调理" in w.status_link.text()
+        idx_sim_src = w.src_combo.findData("sim")
+        if idx_sim_src >= 0:
+            w.src_combo.setCurrentIndex(idx_sim_src)
+        idx_sim_drv = w.drv_combo.findData("sim")
+        if idx_sim_drv >= 0:
+            w.drv_combo.setCurrentIndex(idx_sim_drv)
+        w._connect(silent=True)
+        _app.processEvents()
+        try:
+            assert w.driver is not None and w.reader is not None
+            assert w.reader._pose_getter == w._get_carrier_pose
+            assert w.reader._thresh_getter == w._get_thresh
+            assert w.reader._cfar_getter == w._get_cfar_mode
+            assert w.reader._control_getter == w._get_sw_video_control
+            assert w._is_hw_video_active() is True
+            assert "硬件" in w.status_link.text()
+            assert abs(w.driver.control_state().get("gain", 0.0) - 1.3) < 1e-6
+        finally:
+            w._disconnect("test_done")
+            _app.processEvents()
+        assert w._is_hw_video_active() is False
+        assert "软调理" in w.status_link.text()
+
+        # 恢复虚拟控制驱动用于后续单元验证
+        w.driver = _FakeCtlDriver()
+        w.set_video_control(gain=1.3, stc=0.65, ftc=0.25)
+        w._apply_caps(caps)
+
+        # 5f. ppi2 同步：开启近距窗口后校验 trail_mode / persistence / carrier_state
+        w._set_trail_mode("relative")
+        w._set_persistence_seconds(2.5)
+        w._toggle_near(True)
+        _app.processEvents()
+        assert w.ppi2.trail_mode == "relative"
+        assert abs(w.ppi2._persistence_sec - 2.5) < 1e-4
+        assert w.ppi2._world_frame is True and w.ppi2._carrier_pose is not None
+
+        # 5g. 真实 ReaderThread 链路：携带 pose_getter / _bg_lock 原子快照 + _process_frame_bg
+        w.set_video_control(gain=1.0, stc=0.5, ftc=0.0)
+        w._carrier_pose = CarrierPose(ts=time.monotonic(), x=3.0, y=5.0, yaw_deg=30.0)
+        rt_frames: list[RadarFrame] = []
+
+        class _OneShotDriver:
+            def __init__(self):
+                self._sent = False
+
+            def read(self):
+                if self._sent:
+                    time.sleep(0.01)
+                    return None
+                self._sent = True
+                return RadarFrame(
+                    timestamp=time.monotonic(),
+                    scan=sc_cfar.copy(),
+                    az_axis=az24.copy(),
+                    r_axis=r_ax.copy(),
+                )
+
+        rt = ReaderThread(
+            _OneShotDriver(),
+            w,
+            caps=caps,
+            thresh_getter=w._get_thresh,
+            cfar_getter=w._get_cfar_mode,
+            calib_getter=w._get_calib_pose_and_world,
+            pose_getter=w._get_carrier_pose,
+            control_getter=w._get_sw_video_control,
+            post_processor=w._process_frame_bg,
+        )
+        rt.frameReady.connect(lambda fr_out: rt_frames.append(fr_out))
+        rt.start()
+        try:
+            deadline = time.monotonic() + 2.0
+            while not rt_frames and time.monotonic() < deadline:
+                _app.processEvents()
+                time.sleep(0.01)
+        finally:
+            rt.stop()
+        assert rt_frames, "真实 ReaderThread 应产出处理后的帧"
+        rt_out = rt_frames[0]
+        assert rt_out.meta.get("_normalized") is True and rt_out.meta.get("_bg_processed") is True
+        assert rt_out.meta.get("_calib_pose_applied", {}).get("world") is True, "ReaderThread 必须传递 pose 完成世界系稳态"
+        assert "cfar_envelope" in rt_out.meta and len(rt_out.meta["cfar_envelope"]) == 64
+
+        w._on_frame(rt_out)
         _app.processEvents()
         assert w.ascope._cfar_env is not None and w.ascope._cfar_env.size == 64
         assert w.ppi._world_frame is True and w.ppi._carrier_pose is not None
+        assert w.ppi2._world_frame is True and w.ppi2._carrier_pose is not None
 
-        # 验证主控台 spinbox 联动与 clutter_map 不错位
+        # 验证主控台 spinbox 联动
         w.stc_spin.setValue(0.5)
         w.ftc_spin.setValue(0.2)
         _app.processEvents()
         assert abs(ctl_calls[-1]["stc"] - 0.5) < 1e-6 and abs(ctl_calls[-1]["ftc"] - 0.2) < 1e-6
 
+        # 5h. clutter_map 二次处理不重复压制 scan，且不错位
         w.clutter_map.enabled = True
         w.clutter_map.warmup = 1
-        raw_cm = RadarFrame(
+        w.clutter_map.reset()
+        raw_cm1 = RadarFrame(
             timestamp=time.monotonic() + 0.1,
             scan=sc_cfar.copy(),
             az_axis=az24.copy(),
             r_axis=r_ax.copy(),
             meta={"carrier_pose": {"x": 2.0, "y": 4.0, "yaw_deg": 25.0}},
         )
-        proc_cm = w._process_frame_bg(raw_cm)
+        _ = w._process_frame_bg(raw_cm1)
+        raw_cm2 = RadarFrame(
+            timestamp=time.monotonic() + 0.2,
+            scan=sc_cfar.copy(),
+            az_axis=az24.copy(),
+            r_axis=r_ax.copy(),
+            meta={"carrier_pose": {"x": 2.0, "y": 4.0, "yaw_deg": 25.0}},
+        )
+        proc_cm = w._process_frame_bg(raw_cm2)
+        scan_after_bg = proc_cm.scan.copy()
+        frames_after_bg = w.clutter_map.frames
+        w._on_frame(proc_cm)
+        _app.processEvents()
+        assert w.clutter_map.frames == frames_after_bg, "_on_frame 不应再次递增 clutter_map 帧计数"
+        assert np.allclose(proc_cm.scan, scan_after_bg, atol=1e-6), "_on_frame 不应对 _bg_processed 帧二次压制 scan"
+
         proc_cm2 = pipeline.normalize(
             proc_cm, caps, calib=SweepCalib(), pose=CarrierPose(x=2.0, y=4.0, yaw_deg=25.0),
             world_frame=True, stc=0.5, ftc=0.2,
         )
         assert np.allclose(proc_cm2.az_axis, proc_cm.az_axis, atol=1e-6), "clutter_map 后重复 normalize 不应错位"
+
+        # 5i. _on_frame 未走 _bg_processed 的 clutter_map 回退分支也应平移重检目标
+        fb_scan = np.full((24, 64), 0.02, dtype=np.float32)
+        fb_scan[12, 48] = 0.95
+        raw_fb = RadarFrame(
+            timestamp=time.monotonic() + 0.3,
+            scan=fb_scan,
+            az_axis=az24.copy(),
+            r_axis=r_ax.copy(),
+            meta={"carrier_pose": {"x": 5.0, "y": 8.0, "yaw_deg": 0.0}},
+        )
+        w._carrier_pose = CarrierPose(ts=time.monotonic(), x=5.0, y=8.0, yaw_deg=0.0)
+        w._on_frame(raw_fb)
+        _app.processEvents()
+        assert raw_fb.targets and any(t.y > float(r_ax[48]) + 3.0 for t in raw_fb.targets), (
+            f"_on_frame clutter_map 回退分支重检目标应包含世界平移 (x=5, y=8): {raw_fb.targets}"
+        )
     finally:
         w.driver = None
         w.close()

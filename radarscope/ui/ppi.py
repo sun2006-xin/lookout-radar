@@ -139,8 +139,8 @@ class PPIWidget(QWidget):
         self._heading_deg = 0.0   # 平台航向，画地图时要用
         self._north_up = False
         self._t_prev = 0.0
-        self.tau = 1.1              # 余晖时间常数，秒
-        self._persistence_sec = 1.1 * log(2.0)
+        self._persistence_sec = 1.1
+        self.tau = 1.1 / log(2.0)   # 余晖时间常数（半衰期 1.1 s），秒
         self._disp_buf: np.ndarray | None = None
         self._img_dirty = True
 
@@ -170,11 +170,20 @@ class PPIWidget(QWidget):
         trail_xy: list[tuple[float, float]] | None = None,
     ) -> None:
         """更新移动载体位姿与坐标模式（BODY FRAME / WORLD FRAME）及已行进轨迹。"""
+        prev_world = bool(self._world_frame)
+        new_world = bool(world_frame)
         self._carrier_pose = pose
-        self._world_frame = bool(world_frame)
-        if trail_xy is not None:
+        self._world_frame = new_world
+        if new_world != prev_world:
+            # 切换 BODY / WORLD 参考系时清理混合坐标系的旧尾迹与载体轨迹
+            self._trails.clear()
+            self._rel_trails.clear()
+            self._carrier_trail.clear()
+        if not new_world:
+            self._carrier_trail.clear()
+        elif trail_xy is not None:
             self._carrier_trail = [(float(x), float(y)) for x, y in trail_xy]
-        elif self._world_frame and pose is not None:
+        elif pose is not None:
             px, py = float(pose.x), float(pose.y)
             if not self._carrier_trail or hypot(
                 px - self._carrier_trail[-1][0], py - self._carrier_trail[-1][1]
@@ -182,8 +191,6 @@ class PPIWidget(QWidget):
                 self._carrier_trail.append((px, py))
                 if len(self._carrier_trail) > 300:
                     self._carrier_trail = self._carrier_trail[-300:]
-        elif not self._world_frame and pose is None:
-            self._carrier_trail.clear()
         self.update()
 
     # ------------------------------------------------------------------ #

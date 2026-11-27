@@ -175,6 +175,7 @@ class MainWindow(ConnectionController, ExportController,
         self._video_gain = 1.0
         self._video_stc = 0.0
         self._video_ftc = 0.0
+        self._hw_video_active = False
         self._carrier_pose: CarrierPose | None = None
         self._carrier_trail: list[tuple[float, float]] = []
         self._link_t = 0.0
@@ -1328,10 +1329,60 @@ class MainWindow(ConnectionController, ExportController,
         with self._bg_lock:
             return self._sweep_calib, bool(self._world_frame)
 
+    def _get_carrier_pose(self) -> CarrierPose | None:
+        """向后台 ReaderThread 提供线程安全的移动载体位姿快照。"""
+        with self._bg_lock:
+            return self._carrier_pose
+
+    def _get_calib_pose_and_world(self) -> tuple[SweepCalib, CarrierPose | None, bool]:
+        """在单次锁内原子读取 (calib, pose, world_frame) 快照供后台流水线使用。"""
+        with self._bg_lock:
+            return self._sweep_calib, self._carrier_pose, bool(self._world_frame)
+
+    def _get_thresh(self) -> float:
+        """向后台 ReaderThread 提供线程安全的检测门限快照。"""
+        with self._bg_lock:
+            return float(self._thresh)
+
+    def _get_cfar_mode(self) -> str:
+        """向后台 ReaderThread 提供线程安全的 CFAR 算法快照。"""
+        with self._bg_lock:
+            return str(self._cfar_mode)
+
     def _get_video_control(self) -> tuple[float, float, float]:
-        """向后台 ReaderThread 提供线程安全的 (gain, stc, ftc) 参数快照。"""
+        """返回界面配置的 (gain, stc, ftc) 参数快照。"""
         with self._bg_lock:
             return float(self._video_gain), float(self._video_stc), float(self._video_ftc)
+
+    def _is_hw_video_active(self) -> bool:
+        """当前视频调理参数是否已被底层硬件/仿真设备接收执行。"""
+        with self._bg_lock:
+            return bool(self._hw_video_active)
+
+    def _get_sw_video_control(self) -> tuple[float, float, float]:
+        """返回上位机软件侧实际应执行的 (gain, stc, ftc) 快照；硬件接管时透传 (1.0, 0.0, 0.0)。"""
+        with self._bg_lock:
+            if self._hw_video_active:
+                return 1.0, 0.0, 0.0
+            return float(self._video_gain), float(self._video_stc), float(self._video_ftc)
+
+    def _reset_hw_video_state(self) -> None:
+        """断开或连接中断时重置硬件视频控制激活标志并同步底栏。"""
+        with self._bg_lock:
+            self._hw_video_active = False
+        self._update_status_telemetry()
+
+    def _sync_video_control_on_connect(self) -> None:
+        """连接建立后重置硬件视频标志，并将既有非默认 Gain/STC/FTC 状态同步到设备与底栏。"""
+        with self._bg_lock:
+            self._hw_video_active = False
+            g = float(self._video_gain)
+            s = float(self._video_stc)
+            f = float(self._video_ftc)
+        if abs(g - 1.0) > 1e-6 or s > 1e-6 or f > 1e-6:
+            self.set_video_control(gain=g, stc=s, ftc=f, sync_driver=True)
+        else:
+            self._update_status_telemetry()
 
     def _on_video_control_changed(self, *_args) -> None:
         self.set_video_control(
@@ -1372,7 +1423,9 @@ class MainWindow(ConnectionController, ExportController,
             try:
                 drv_ok = bool(drv.set_control(gain=g, stc=s, ftc=f))
             except Exception as exc:
-                self.log.push("warn", f"设备 STC/FTC 下发异常：{type(exc).__name__}: {exc}")
+                with self._bg_lock:
+                    self._hw_video_active = False
+                self.log.push("warn", f"设备 STC/FTC 下发异常（已回退本地软件调理）：{type(exc).__name__}: {exc}")
                 if lc is not None:
                     lc.set_cmd_status(f"{type(exc).__name__}: {exc}")
                     lc.append_tx_log(f"CTRL 失败：{exc}")
@@ -1386,20 +1439,33 @@ class MainWindow(ConnectionController, ExportController,
                     st_txt = str(st.get("last_cmd_status", "") or "")
                 except Exception:
                     st_txt = ""
+            with self._bg_lock:
+                self._hw_video_active = bool(drv_ok)
             if drv_ok:
-                self.log.push("ok", f"设备参数已下发：gain={g:.2f}, stc={s:.2f}, ftc={f:.2f}")
+                self.log.push("ok", f"硬件参数已下发（上位机不重复叠加）：gain={g:.2f}, stc={s:.2f}, ftc={f:.2f}")
                 if lc is not None:
-                    lc.append_tx_log(f"CTRL OK: G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+                    lc.append_tx_log(f"CTRL HW OK: G={g:.2f} STC={s:.2f} FTC={f:.2f}")
                     lc.set_cmd_status(st_txt or f"ok:G={g:.2f} STC={s:.2f} FTC={f:.2f}")
             else:
                 reason = st_txt or "驱动未接收参数"
-                self.log.push("info", f"上位机物理调理生效（设备回执：{reason}）")
+                self.log.push("info", f"设备未接收调理参数（{reason}），当前设备仅执行本地软件物理后处理")
                 if lc is not None:
-                    lc.append_tx_log(f"CTRL 本地调理 (设备={reason}): G={g:.2f} STC={s:.2f} FTC={f:.2f}")
-                    lc.set_cmd_status(f"本地 G={g:.2f} STC={s:.2f} FTC={f:.2f}")
-        elif lc is not None:
-            lc.append_tx_log(f"CTRL (本地物理调理): G={g:.2f} STC={s:.2f} FTC={f:.2f}")
-            lc.set_cmd_status(f"本地 G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+                    lc.append_tx_log(f"CTRL 软调理(仅软件, 设备={reason}): G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+                    lc.set_cmd_status(f"软调理(仅软件) G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+        else:
+            with self._bg_lock:
+                self._hw_video_active = False
+            if drv is not None and not bool(getattr(drv, "supports_control", False)):
+                self.log.push(
+                    "info",
+                    f"当前设备仅执行本地软件物理后处理（协议只读）：gain={g:.2f}, stc={s:.2f}, ftc={f:.2f}",
+                )
+                if lc is not None:
+                    lc.append_tx_log(f"CTRL 软调理(仅软件): G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+                    lc.set_cmd_status(f"软调理(仅软件) G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+            elif lc is not None:
+                lc.append_tx_log(f"CTRL 本地软调理: G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+                lc.set_cmd_status(f"软调理(仅软件) G={g:.2f} STC={s:.2f} FTC={f:.2f}")
 
         self._update_status_telemetry()
         return drv_ok
@@ -1463,7 +1529,10 @@ class MainWindow(ConnectionController, ExportController,
             calib_val = self._sweep_calib
             world_flag = bool(self._world_frame)
             pose_val = self._carrier_pose
-            g, s, ftc = self._video_gain, self._video_stc, self._video_ftc
+            if self._hw_video_active:
+                g, s, ftc = 1.0, 0.0, 0.0
+            else:
+                g, s, ftc = float(self._video_gain), float(self._video_stc), float(self._video_ftc)
             thresh_val = float(self._thresh)
             cfar_val = str(self._cfar_mode)
 
@@ -1506,15 +1575,17 @@ class MainWindow(ConnectionController, ExportController,
     def _on_frame(self, frame) -> None:
         if self._paused:
             return                       # 暂停时画面冻住，方便截图或细看
+        calib_val, pose_val, world_flag = self._get_calib_pose_and_world()
+        thresh_val = self._get_thresh()
+        cfar_val = self._get_cfar_mode()
         if frame.meta.get("_normalized"):
             f = frame
         else:
             try:
-                calib_val, world_flag = self._get_calib_and_world()
-                g, s, ftc = self._get_video_control()
+                g, s, ftc = self._get_sw_video_control()
                 f = pipeline.normalize(
-                    frame, self.caps, threshold=self._thresh, cfar_mode=self._cfar_mode,
-                    calib=calib_val, pose=self._carrier_pose, world_frame=world_flag,
+                    frame, self.caps, threshold=thresh_val, cfar_mode=cfar_val,
+                    calib=calib_val, pose=pose_val, world_frame=world_flag,
                     gain=g, stc=s, ftc=ftc,
                 )
             except Exception as exc:
@@ -1552,14 +1623,15 @@ class MainWindow(ConnectionController, ExportController,
                 f = self.clutter_map.apply(f)
                 if self.clutter_map.frames >= self.clutter_map.warmup:
                     f.targets = pipeline.detect_targets(
-                        f, threshold=self._thresh,
+                        f, threshold=thresh_val,
                         max_targets=max(8, self.caps.max_targets or 8),
-                        cfar_mode=self._cfar_mode,
+                        cfar_mode=cfar_val,
                     )
+                    self._translate_redetected_targets(f, calib_val, pose_val, world_flag)
 
             if self.sim_station.active():
                 f = self.sim_station.merge_into_frame(
-                    f, self.caps, dt, threshold=self._thresh, cfar_mode=self._cfar_mode
+                    f, self.caps, dt, threshold=thresh_val, cfar_mode=cfar_val
                 )
 
         period = f.meta.get("scan_period")
@@ -1585,8 +1657,8 @@ class MainWindow(ConnectionController, ExportController,
 
         all_tracks = self.tracker.tracks
 
-        # ---- 物理增益兜底：仅当未经过 pipeline 视频调理时做显示缩放 ----
-        g_disp, _, _ = self._get_video_control()
+        # ---- 物理增益兜底：仅当硬件未接管且未经过 pipeline 视频调理时做显示缩放 ----
+        g_disp, _, _ = self._get_sw_video_control()
         if abs(g_disp - 1.0) > 1e-3 and f.scan is not None and not (
             isinstance(f.meta, dict) and f.meta.get("_video_conditioned")
         ):
@@ -1617,6 +1689,8 @@ class MainWindow(ConnectionController, ExportController,
             pose_now = self._carrier_pose
             trail_now = list(self._carrier_trail) if wf_now else None
         self.ppi.set_carrier_state(pose_now, wf_now, trail_xy=trail_now)
+        if self.dock_near.isVisible():
+            self.ppi2.set_carrier_state(pose_now, wf_now, trail_xy=trail_now)
 
         # ---- CPA/TCPA：防撞用的最近会遇距离与时间 ----
         self._cpa = cpa.evaluate(all_tracks, float(self.speed_spin.value()),
@@ -1905,11 +1979,18 @@ class MainWindow(ConnectionController, ExportController,
             bits.append(tr("杂波抑制"))
         if self.land_mask.enabled:
             bits.append(tr("陆地掩膜"))
-        _, stc_v, ftc_v = self._get_video_control()
+        gain_v, stc_v, ftc_v = self._get_video_control()
+        hw_video = self._is_hw_video_active()
+        vid_parts: list[str] = []
+        if abs(gain_v - 1.0) > 1e-3:
+            vid_parts.append(f"Gain:{gain_v:.2f}")
         if stc_v > 1e-3:
-            bits.append(f"STC:{stc_v:.2f}")
+            vid_parts.append(f"STC:{stc_v:.2f}")
         if ftc_v > 1e-3:
-            bits.append(f"FTC:{ftc_v:.2f}")
+            vid_parts.append(f"FTC:{ftc_v:.2f}")
+        if vid_parts:
+            prefix = "硬件" if hw_video else "软调理(仅软件)"
+            bits.append(f"{prefix} {' '.join(vid_parts)}")
         if self.sim_station.jam_mode != "none":
             bits.append(f"干扰:{self.sim_station.jam_mode.upper()}")
         if self.map_layer is not None and self.map_layer.enabled:
@@ -1964,6 +2045,13 @@ class MainWindow(ConnectionController, ExportController,
             self.ppi2.set_palette(self.pal_combo.currentData())
             self.ppi2.set_orientation(self.btn_north.isChecked(), self.heading_spin.value())
             self.ppi2.set_capabilities(caps)
+            self.ppi2.set_trail_mode(self.ppi.trail_mode)
+            self.ppi2.set_persistence_seconds(self.ppi._persistence_sec)
+            with self._bg_lock:
+                wf_now = bool(self._world_frame)
+                pose_now = self._carrier_pose
+                trail_now = list(self._carrier_trail) if wf_now else None
+            self.ppi2.set_carrier_state(pose_now, wf_now, trail_xy=trail_now)
             self._sync_zones()
 
     def _open_control(self) -> None:
@@ -1979,7 +2067,7 @@ class MainWindow(ConnectionController, ExportController,
                         state[k] = float(drv_state[k])
             except Exception as exc:
                 LOG.debug("读取驱动控制状态失败：%s", exc)
-        dlg = ControlDialog(supported, state, self)
+        dlg = ControlDialog(supported, state, self, connected=drv is not None)
         if dlg.exec_() != QDialog.Accepted:
             return
         vals = dlg.values()
