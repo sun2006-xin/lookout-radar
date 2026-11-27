@@ -125,7 +125,7 @@ class ReaderThread(QThread):
 
     def __init__(self, driver, parent=None, caps=None,
                  thresh_getter=None, cfar_getter=None, stall_timeout_s: float = 0.0,
-                 post_processor=None, calib_getter=None):
+                 post_processor=None, calib_getter=None, control_getter=None):
         super().__init__(parent)
         self.driver = driver
         self._caps = caps
@@ -134,6 +134,7 @@ class ReaderThread(QThread):
         self._stall_timeout_s = max(0.0, float(stall_timeout_s))
         self._post_processor = post_processor
         self._calib_getter = calib_getter
+        self._control_getter = control_getter
         self._alive = True
 
     def stop(self) -> None:
@@ -155,6 +156,9 @@ class ReaderThread(QThread):
                         calib_val, world_flag = (
                             self._calib_getter() if self._calib_getter is not None else (None, False)
                         )
+                        gain_val, stc_val, ftc_val = (
+                            self._control_getter() if self._control_getter is not None else (1.0, 0.0, 0.0)
+                        )
                         frame = pipeline.normalize(
                             frame,
                             self._caps,
@@ -162,10 +166,13 @@ class ReaderThread(QThread):
                             cfar_mode=str(self._cfar_getter()),
                             calib=calib_val,
                             world_frame=bool(world_flag),
+                            gain=float(gain_val),
+                            stc=float(stc_val),
+                            ftc=float(ftc_val),
                         )
+                        frame.meta["_normalized"] = True
                         if self._post_processor is not None:
                             frame = self._post_processor(frame)
-                        frame.meta["_normalized"] = True
                     except Exception as exc:
                         LOG.warning("后台流水线处理异常（跳过帧）：%s", exc)
                         continue
@@ -371,6 +378,7 @@ class ConnectionController:
             stall_timeout_s=5.0 if is_live_hw else 0.0,
             post_processor=getattr(self, "_process_frame_bg", None),
             calib_getter=getattr(self, "_get_calib_and_world", None),
+            control_getter=getattr(self, "_get_video_control", None),
         )
         self.reader.frameReady.connect(self._on_frame)
         self.reader.failed.connect(self._on_failed)
@@ -1227,25 +1235,29 @@ class AlarmBarController:
         """
         zs: list[tuple] = []
         polys: list[tuple] = []
+        auto_acq_ids: set[str] = set()
         for r in getattr(self.alarm, "rules", []):
             if not getattr(r, "enabled", True):
                 continue
             p = r.params or {}
+            auto_acq = bool(p.get("auto_acquire", False))
+            if auto_acq:
+                auto_acq_ids.add(str(r.id))
             if r.kind == "zone":
                 try:
                     zs.append((float(p.get("cx", 0.0)), float(p.get("cy", 0.0)),
-                               float(p.get("r", 1.0)), str(r.level), str(r.id)))
+                               float(p.get("r", 1.0)), str(r.level), str(r.id), auto_acq))
                 except (TypeError, ValueError):
                     continue
             elif r.kind == "poly_zone":
                 pts = [(float(pt[0]), float(pt[1])) for pt in (p.get("points") or []) if len(pt) >= 2]
                 if len(pts) >= 3:
-                    polys.append((pts, str(r.level), str(r.id)))
+                    polys.append((pts, str(r.level), str(r.id), auto_acq))
         # _load_rules() 在界面构造之前就会跑一次，那时还没有 ppi
         for name in ("ppi", "ppi2"):
             w = getattr(self, name, None)
             if w is not None:
-                w.set_alarm_zones(zs, polys)
+                w.set_alarm_zones(zs, polys, auto_acquire_ids=auto_acq_ids)
         zp = getattr(self, "zones_panel", None)
         if zp is not None:
             zp.refresh_zones(list(getattr(self.alarm, "rules", [])))

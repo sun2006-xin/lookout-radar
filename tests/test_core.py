@@ -3756,6 +3756,181 @@ def test_bscope_and_engineering_ascope() -> None:
     ok("Task 7: 工程级 B-Scope 视图与 dB/CFAR 包络 A-Scope 及主窗口联动")
 
 
+def test_ppi_persistence_trails_and_stc() -> None:
+    """Task 8: PPI 专业化（物理余晖/True-Relative尾迹/防区起批/载体稳态）与物理 STC/FTC 链路。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from math import log
+    from pathlib import Path
+    from PyQt5.QtWidgets import QApplication
+    from radarscope.core.calibration import CarrierPose, SweepCalib
+    from radarscope.core.model import Capabilities, RadarFrame, Target
+    from radarscope.ui.mainwindow import MainWindow
+    from radarscope.ui.ppi import PPIWidget
+
+    # 架构约束：core 禁 PyQt5，ui 禁 serial / struct.unpack
+    root = Path(__file__).resolve().parents[1]
+    assert "PyQt5" not in (root / "radarscope" / "core" / "pipeline.py").read_text(encoding="utf-8")
+    for rel in ("ppi.py", "controllers.py", "mainwindow.py"):
+        src = (root / "radarscope" / "ui" / rel).read_text(encoding="utf-8")
+        assert "import serial" not in src and "struct.unpack" not in src, f"{rel} 违反分层约束"
+
+    # 1. apply_video_conditioning: STC 近距压制 & FTC 平缓背景抑制保留脉冲峰
+    r_ax = np.linspace(0.5, 50.0, 64, dtype=np.float32)
+    uniform_scan = np.full((8, 64), 0.5, dtype=np.float32)
+    ident = pipeline.apply_video_conditioning(uniform_scan, r_ax)
+    assert np.allclose(ident, uniform_scan, atol=1e-6), "默认 gain=1, stc=0, ftc=0 应零开销直通"
+
+    stc_out = pipeline.apply_video_conditioning(uniform_scan, r_ax, gain=1.0, stc=0.7, ftc=0.0)
+    near_mean = float(stc_out[:, :32].mean())
+    far_mean = float(stc_out[:, 32:].mean())
+    assert near_mean < 0.7 * far_mean, f"STC=0.7 近距均值应 < 0.7*远距均值：{near_mean:.3f} vs {far_mean:.3f}"
+    assert float(stc_out[:, -1].mean()) > 0.40, "STC 远端应保留绝大部分能量"
+
+    clutter_bg = np.full((8, 64), 0.45, dtype=np.float32)
+    clutter_bg[:, 32] = 0.95
+    ftc_out = pipeline.apply_video_conditioning(clutter_bg, r_ax, gain=1.0, stc=0.0, ftc=0.8)
+    bg_after = float(np.median(ftc_out[:, :20]))
+    peak_after = float(ftc_out[:, 32].mean())
+    assert bg_after < 0.15, f"FTC=0.8 应压低均匀背景：{bg_after:.3f}"
+    assert peak_after > 0.45 and peak_after > bg_after * 3.5, (
+        f"FTC=0.8 应保留脉冲目标峰：{peak_after:.3f} vs bg {bg_after:.3f}"
+    )
+
+    # 2. pipeline.normalize(..., cfar_mode="auto", stc=0.5) 产出 frame.meta["cfar_envelope"]
+    caps = Capabilities(
+        name="CondTest", form="sector", has_scan=True, has_azimuth=True,
+        az_fov=120.0, range_min=0.5, range_max=50.0,
+    )
+    sc_cfar = np.full((24, 64), 0.03, dtype=np.float32)
+    sc_cfar[:, :6] = 0.40   # 近距强海/地杂波
+    sc_cfar[12, 48] = 0.92  # 远距真目标
+    fr = RadarFrame(
+        timestamp=10.0,
+        scan=sc_cfar,
+        az_axis=np.radians(np.linspace(-60.0, 60.0, 24, dtype=np.float32)),
+        r_axis=r_ax,
+    )
+    out = pipeline.normalize(fr, caps, cfar_mode="auto", stc=0.5)
+    env = out.meta.get("cfar_envelope")
+    assert env is not None and len(env) == 64, f"normalize 应产出 1D cfar_envelope: {type(env)}"
+    assert np.all(np.isfinite(env)) and np.all(np.asarray(env) >= 0.0)
+
+    # 3. PPIWidget 物理余晖、True/Relative 尾迹、防区自动起批与载体 World/Body 稳态渲染
+    _app = QApplication.instance() or QApplication([])
+    ppi = PPIWidget()
+    ppi.resize(400, 400)
+    ppi.set_capabilities(caps)
+    ppi.set_persistence_seconds(2.0)
+    assert abs(ppi.tau - (2.0 / log(2.0))) < 1e-4
+
+    # 验证基于真实 dt 的半衰期指数衰减
+    sc_imp = np.zeros((24, 64), dtype=np.float32)
+    sc_imp[12, 32] = 1.0
+    az24 = np.radians(np.linspace(-60.0, 60.0, 24, dtype=np.float32))
+    ppi.push_frame(RadarFrame(timestamp=1.0, scan=sc_imp, az_axis=az24, r_axis=r_ax), [])
+    peak1 = float(ppi._cflat.max())
+    ppi.push_frame(RadarFrame(timestamp=3.0, scan=np.zeros_like(sc_imp), az_axis=az24, r_axis=r_ax), [])
+    peak2 = float(ppi._cflat.max())
+    assert peak1 > 0.8 and abs(peak2 / peak1 - 0.5) < 0.08, f"2.0s 半衰期衰减应≈0.5: {peak2:.3f}/{peak1:.3f}"
+
+    # 防区自动起批属性高亮 + True / Relative 尾迹切换 + set_carrier_state
+    ppi.show_zones = True
+    ppi.set_alarm_zones([(5.0, 15.0, 4.0, "warn", "gz1", True)])
+    pose = CarrierPose(ts=4.0, x=1.0, y=2.0, yaw_deg=35.0, vx=0.0, vy=1.5)
+    ppi.set_carrier_state(pose, world_frame=False)
+    pm_body = ppi.grab().toImage()
+
+    ppi.set_trail_mode("true")
+    ppi.set_carrier_state(pose, world_frame=True, trail_xy=[(0.0, 0.0), (1.0, 2.0)])
+    ppi.push_frame(
+        RadarFrame(timestamp=4.0, scan=sc_imp, az_axis=az24, r_axis=r_ax),
+        [Target(x=2.0, y=12.0, tid=1, snr=0.9)],
+    )
+    pose2 = CarrierPose(ts=4.2, x=4.0, y=6.0, yaw_deg=35.0, vx=0.0, vy=1.5)
+    ppi.set_carrier_state(pose2, world_frame=True)
+    ppi.push_frame(
+        RadarFrame(timestamp=4.2, scan=sc_imp, az_axis=az24, r_axis=r_ax),
+        [Target(x=2.5, y=13.0, tid=1, snr=0.9)],
+    )
+    pm_world = ppi.grab().toImage()
+    assert pm_world != pm_body, "WORLD FRAME 与 BODY FRAME / 轨迹渲染应产生明显视觉差异"
+    ppi.set_trail_mode("relative")
+    pm_rel = ppi.grab().toImage()
+    assert not pm_rel.isNull() and pm_rel != pm_world, "True / Relative 尾迹切换应产生差异"
+    ppi.close()
+
+    # 4. MainWindow 双向 STC/FTC 联动：ControlDialog/set_video_control -> driver.set_control + _process_frame_bg
+    w = MainWindow()
+    w.show()
+    try:
+        w._apply_caps(caps)
+        ctl_calls: list[dict] = []
+
+        class _FakeCtlDriver:
+            id = "fake_ctl"
+            label = "FakeCtl"
+            supports_control = True
+
+            def set_control(self, **kwargs) -> bool:
+                ctl_calls.append(dict(kwargs))
+                return True
+
+            def control_state(self) -> dict:
+                return {"last_cmd_status": "ok:stc_ftc", **(ctl_calls[-1] if ctl_calls else {})}
+
+            def describe(self) -> str:
+                return "FakeCtl"
+
+        w.driver = _FakeCtlDriver()
+        w.link_console.chk_world_frame.setChecked(True)
+        w.set_video_control(gain=1.3, stc=0.65, ftc=0.25)
+        _app.processEvents()
+        assert ctl_calls and abs(ctl_calls[-1]["stc"] - 0.65) < 1e-6 and abs(ctl_calls[-1]["ftc"] - 0.25) < 1e-6
+        assert "ok:stc_ftc" in w.link_console.lbl_cmd_status.text()
+
+        raw_bg = RadarFrame(
+            timestamp=time.monotonic(),
+            scan=sc_cfar.copy(),
+            az_axis=az24.copy(),
+            r_axis=r_ax.copy(),
+            meta={"carrier_pose": {"x": 2.0, "y": 4.0, "yaw_deg": 25.0, "vx": 0.0, "vy": 1.0}},
+        )
+        proc = w._process_frame_bg(raw_bg)
+        assert "cfar_envelope" in proc.meta and len(proc.meta["cfar_envelope"]) == 64
+        w._on_frame(proc)
+        _app.processEvents()
+        assert w.ascope._cfar_env is not None and w.ascope._cfar_env.size == 64
+        assert w.ppi._world_frame is True and w.ppi._carrier_pose is not None
+
+        # 验证主控台 spinbox 联动与 clutter_map 不错位
+        w.stc_spin.setValue(0.5)
+        w.ftc_spin.setValue(0.2)
+        _app.processEvents()
+        assert abs(ctl_calls[-1]["stc"] - 0.5) < 1e-6 and abs(ctl_calls[-1]["ftc"] - 0.2) < 1e-6
+
+        w.clutter_map.enabled = True
+        w.clutter_map.warmup = 1
+        raw_cm = RadarFrame(
+            timestamp=time.monotonic() + 0.1,
+            scan=sc_cfar.copy(),
+            az_axis=az24.copy(),
+            r_axis=r_ax.copy(),
+            meta={"carrier_pose": {"x": 2.0, "y": 4.0, "yaw_deg": 25.0}},
+        )
+        proc_cm = w._process_frame_bg(raw_cm)
+        proc_cm2 = pipeline.normalize(
+            proc_cm, caps, calib=SweepCalib(), pose=CarrierPose(x=2.0, y=4.0, yaw_deg=25.0),
+            world_frame=True, stc=0.5, ftc=0.2,
+        )
+        assert np.allclose(proc_cm2.az_axis, proc_cm.az_axis, atol=1e-6), "clutter_map 后重复 normalize 不应错位"
+    finally:
+        w.driver = None
+        w.close()
+
+    ok("Task 8: PPI 物理余晖/True-Relative尾迹/防区起批/载体稳态 + 物理 STC/FTC 链路反馈")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -3784,7 +3959,8 @@ def main() -> int:
                test_ti_tlv1020_and_bidirectional_control,
                test_servo_backlash_and_mobile_car_stabilization,
                test_link_console_widget,
-               test_bscope_and_engineering_ascope):
+               test_bscope_and_engineering_ascope,
+               test_ppi_persistence_trails_and_stc):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

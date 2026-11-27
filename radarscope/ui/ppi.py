@@ -12,16 +12,21 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from math import atan2, cos, degrees, exp, hypot, radians, sin, sqrt
+from math import atan2, cos, degrees, exp, hypot, log, radians, sin, sqrt
+from typing import TYPE_CHECKING, Iterable
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import QMenu, QSizePolicy, QWidget
 
+from ..core.alarm import point_in_polygon
 from ..core.model import Capabilities, RadarFrame, Target
 from ..core.viewmath import fmt_bearing, fmt_distance, point_to_polar
 from .theme import DEFAULT_PALETTE, PALETTES, color_table, mono_font
+
+if TYPE_CHECKING:
+    from ..core.calibration import CarrierPose
 
 
 def _fmt_rng(m: float, rmax: float) -> str:
@@ -85,14 +90,17 @@ class PPIWidget(QWidget):
         self._tracks: list[Target] = []
         #: 尾迹：每个航迹号最近若干个位置。船用/岸基雷达都有，用于判断运动趋势
         self._trails: dict[int, deque] = {}
+        self._rel_trails: dict[int, deque] = {}
         self.trail_len = 36
         self.show_trails = True
+        self.trail_mode = "true"    # "true" (真运动/世界固定轨迹) | "relative" (相对本平台轨迹)
         self.doppler_color = True
         self.show_cov = False
         #: 告警禁入区 (cx, cy, r, level)，与 alarm 规则里的 zone 同源
-        #: (cx, cy, r, level, rule_id)
+        #: (cx, cy, r, level, rule_id[, auto_acquire])
         self._zones: list[tuple] = []
         self._poly_zones: list[tuple] = []
+        self._auto_acquire_zone_ids: set[str] = set()
         self._zone_selected: str = ""
         self.show_zones = False
         #: 电子方位线 (方位°, 距离m)：经典雷达的 EBL/VRM
@@ -108,6 +116,10 @@ class PPIWidget(QWidget):
         #: 真运动显示时本舰已行驶的距离（米），画面按它整体平移
         self.origin = (0.0, 0.0)
         self.true_motion = False
+        #: 移动载体世界/车体稳态参考状态
+        self._carrier_pose: CarrierPose | None = None
+        self._world_frame = False
+        self._carrier_trail: list[tuple[float, float]] = []
         #: AIS 目标（本地米制坐标 + 名称）
         self.map_layer = None      # 由主窗口注入，需提供 image/mpp/anchor_px
         self._map_pix_cache: QPixmap | None = None
@@ -128,8 +140,51 @@ class PPIWidget(QWidget):
         self._north_up = False
         self._t_prev = 0.0
         self.tau = 1.1              # 余晖时间常数，秒
+        self._persistence_sec = 1.1 * log(2.0)
         self._disp_buf: np.ndarray | None = None
         self._img_dirty = True
+
+    def set_persistence_seconds(self, sec: float) -> None:
+        """设置物理余晖半衰期（秒），内部换算指数衰减时间常数 tau = sec / ln(2)。"""
+        val = max(0.0, float(sec))
+        self._persistence_sec = val
+        self.tau = max(1e-3, val / log(2.0)) if val > 0.0 else 1e-3
+        self.update()
+
+    def set_trail_mode(self, mode: str) -> None:
+        """切换航迹尾迹参考系：'true'（真运动/世界固定）或 'relative'（相对载体）。"""
+        norm = "relative" if str(mode or "").strip().lower().startswith("rel") else "true"
+        if norm != self.trail_mode:
+            self.trail_mode = norm
+            self.update()
+
+    def set_auto_acquire_zones(self, rule_ids: Iterable[str]) -> None:
+        """设置启用防区自动起批标记的警戒区 rule_id 集合。"""
+        self._auto_acquire_zone_ids = {str(rid) for rid in (rule_ids or ())}
+        self.update()
+
+    def set_carrier_state(
+        self,
+        pose: CarrierPose | None,
+        world_frame: bool,
+        trail_xy: list[tuple[float, float]] | None = None,
+    ) -> None:
+        """更新移动载体位姿与坐标模式（BODY FRAME / WORLD FRAME）及已行进轨迹。"""
+        self._carrier_pose = pose
+        self._world_frame = bool(world_frame)
+        if trail_xy is not None:
+            self._carrier_trail = [(float(x), float(y)) for x, y in trail_xy]
+        elif self._world_frame and pose is not None:
+            px, py = float(pose.x), float(pose.y)
+            if not self._carrier_trail or hypot(
+                px - self._carrier_trail[-1][0], py - self._carrier_trail[-1][1]
+            ) > 1e-3:
+                self._carrier_trail.append((px, py))
+                if len(self._carrier_trail) > 300:
+                    self._carrier_trail = self._carrier_trail[-300:]
+        elif not self._world_frame and pose is None:
+            self._carrier_trail.clear()
+        self.update()
 
     # ------------------------------------------------------------------ #
     def set_capabilities(self, caps: Capabilities) -> None:
@@ -168,6 +223,9 @@ class PPIWidget(QWidget):
         self._cflat[:] = 0.0
         self._tracks = []
         self._trails.clear()
+        self._rel_trails.clear()
+        self._carrier_trail.clear()
+        self._carrier_pose = None
         self._sweep_az = None
         self._t_prev = 0.0
         self._ew_meta = None
@@ -197,7 +255,7 @@ class PPIWidget(QWidget):
             if vals.shape != self._valid.shape:
                 return
             valid_idx = self._lut[self._valid]
-            self._cflat[valid_idx] = 0.0
+            # 保留按 dt 指数衰减后的余晖能量，再用当前帧回波做 max 保持（防噪声累加）
             np.maximum.at(self._cflat, valid_idx, vals[self._valid])
 
             fresh = frame.meta.get("fresh_az")
@@ -332,6 +390,7 @@ class PPIWidget(QWidget):
         self._draw_zones(p, cx, cy, R, pal)
         self._draw_ew_overlays(p, cx, cy, R, pal)
         self._draw_sweep(p, cx, cy, R, pal)
+        self._draw_carrier_state(p, cx, cy, R, pal)
         self._draw_trails(p, cx, cy, R, pal)
         self._draw_targets(p, cx, cy, R, pal)
         self._draw_ais(p, cx, cy, R, pal)
@@ -343,17 +402,31 @@ class PPIWidget(QWidget):
 
         self._draw_ebl(p, cx, cy, R, pal)
         self._draw_probe(p, pal)
+        self._draw_frame_badge(p, pal)
 
         p.setPen(QPen(QColor(0, 0, 0, 0)))
         p.end()
 
     # ------------------------------------------------------------------ #
-    def set_alarm_zones(self, zones: list[tuple[float, float, float, str]],
-                        poly_zones: list[tuple] | None = None) -> None:
-        """告警规则里的圆形与多边形禁入区，画到屏上。"""
+    def set_alarm_zones(
+        self,
+        zones: list[tuple],
+        poly_zones: list[tuple] | None = None,
+        auto_acquire_ids: Iterable[str] | None = None,
+    ) -> None:
+        """告警规则里的圆形与多边形禁入区，画到屏上（支持自动起批防区高亮）。"""
         self._zones = list(zones or [])
         if poly_zones is not None:
             self._poly_zones = list(poly_zones)
+        acq = {str(rid) for rid in (auto_acquire_ids or ())}
+        for z in self._zones:
+            if len(z) >= 6 and bool(z[5]) and len(z) >= 5:
+                acq.add(str(z[4]))
+        for pz in self._poly_zones:
+            if len(pz) >= 4 and bool(pz[3]) and len(pz) >= 3:
+                acq.add(str(pz[2]))
+        if auto_acquire_ids is not None or acq:
+            self._auto_acquire_zone_ids = acq
         self.update()
 
     def set_ebl(self, az_deg: float | None, rng: float = 0.0) -> None:
@@ -365,30 +438,74 @@ class PPIWidget(QWidget):
         if not self.show_trails:
             return
         alive: set[int] = set()
+        pose = self._carrier_pose if self._world_frame else None
         for t in tracks:
             if t.tid < 0:
                 continue
             alive.add(t.tid)
-            dq = self._trails.get(t.tid)
-            if dq is None:
-                dq = deque(maxlen=self.trail_len)
-                self._trails[t.tid] = dq
-            # 位置没动就不追加，避免静止目标把尾巴堆在一处
-            if not dq or abs(dq[-1][0] - t.x) > 1e-3 or abs(dq[-1][1] - t.y) > 1e-3:
-                dq.append((t.x, t.y))
+            if pose is not None:
+                tx_true, ty_true = float(t.x), float(t.y)
+                dx, dy = tx_true - float(pose.x), ty_true - float(pose.y)
+                yaw = radians(float(pose.yaw_deg))
+                cy_w, sy_w = cos(yaw), sin(yaw)
+                tx_rel = dx * cy_w - dy * sy_w
+                ty_rel = dx * sy_w + dy * cy_w
+            else:
+                tx_rel, ty_rel = float(t.x), float(t.y)
+                if self.true_motion:
+                    tx_true = tx_rel + self.origin[0]
+                    ty_true = ty_rel + self.origin[1]
+                else:
+                    tx_true, ty_true = tx_rel, ty_rel
+
+            dq_true = self._trails.get(t.tid)
+            if dq_true is None:
+                dq_true = deque(maxlen=self.trail_len)
+                self._trails[t.tid] = dq_true
+            if not dq_true or abs(dq_true[-1][0] - tx_true) > 1e-3 or abs(dq_true[-1][1] - ty_true) > 1e-3:
+                dq_true.append((tx_true, ty_true))
+
+            dq_rel = self._rel_trails.get(t.tid)
+            if dq_rel is None:
+                dq_rel = deque(maxlen=self.trail_len)
+                self._rel_trails[t.tid] = dq_rel
+            if not dq_rel or abs(dq_rel[-1][0] - tx_rel) > 1e-3 or abs(dq_rel[-1][1] - ty_rel) > 1e-3:
+                dq_rel.append((tx_rel, ty_rel))
+
         for tid in [k for k in self._trails if k not in alive]:
             del self._trails[tid]
+        for tid in [k for k in self._rel_trails if k not in alive]:
+            del self._rel_trails[tid]
 
     def _draw_trails(self, p: QPainter, cx, cy, R, pal) -> None:
-        if not self.show_trails or not self._trails:
+        if not self.show_trails:
+            return
+        use_rel = self.trail_mode == "relative"
+        src_map = self._rel_trails if (use_rel and self._rel_trails) else self._trails
+        if not src_map:
             return
         rmax = max(1e-6, self._caps.range_max)
         base = QColor(*pal["dim"]) if "dim" in pal else QColor(90, 120, 104)
-        for tid, pts in self._trails.items():
+        pose = self._carrier_pose if (use_rel and self._world_frame) else None
+        if pose is not None:
+            yaw = radians(float(pose.yaw_deg))
+            cy_w, sy_w = cos(yaw), sin(yaw)
+        else:
+            cy_w, sy_w = 1.0, 0.0
+
+        for _tid, pts in src_map.items():
             if len(pts) < 2:
                 continue
             poly = QPolygonF()
-            for (x, y) in pts:
+            for (px, py) in pts:
+                if pose is not None:
+                    x = px * cy_w + py * sy_w + float(pose.x)
+                    y = -px * sy_w + py * cy_w + float(pose.y)
+                elif not use_rel and self.true_motion:
+                    x = px - self.origin[0]
+                    y = py - self.origin[1]
+                else:
+                    x, y = px, py
                 r = hypot(x, y)
                 if r > rmax:
                     continue
@@ -404,6 +521,101 @@ class PPIWidget(QWidget):
                 p.setPen(QPen(QColor(base.red(), base.green(), base.blue(), 170), 1.6))
                 p.drawPolyline(recent)
 
+    def _draw_carrier_state(self, p: QPainter, cx: float, cy: float, R: float, pal: dict) -> None:
+        """在 WORLD FRAME 下绘制移动载体当前世界坐标轮廓箭头与已行进轨迹线。"""
+        if not self._world_frame:
+            return
+        rmax = max(1e-6, self._caps.range_max)
+        trail_col = QColor(56, 189, 248, 195)
+        if len(self._carrier_trail) >= 2:
+            poly = QPolygonF()
+            for wx, wy in self._carrier_trail:
+                rr = hypot(wx, wy)
+                if rr <= rmax * 1.15:
+                    poly.append(self._pt(cx, cy, rr / rmax * R, atan2(wx, wy)))
+            if poly.size() >= 2:
+                p.save()
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(trail_col, 1.8, Qt.DashLine))
+                p.drawPolyline(poly)
+                p.restore()
+
+        pose = self._carrier_pose
+        if pose is not None:
+            rr = hypot(pose.x, pose.y)
+            if rr <= rmax * 1.15:
+                pt = self._pt(cx, cy, rr / rmax * R, atan2(pose.x, pose.y))
+                a = radians(float(pose.yaw_deg)) + self._rot
+                s = 10.5
+                arrow = QPolygonF([
+                    QPointF(pt.x() + s * sin(a), pt.y() - s * cos(a)),
+                    QPointF(pt.x() + (s * 0.85) * sin(a + 2.35), pt.y() - (s * 0.85) * cos(a + 2.35)),
+                    QPointF(pt.x() - (s * 0.30) * sin(a), pt.y() + (s * 0.30) * cos(a)),
+                    QPointF(pt.x() + (s * 0.85) * sin(a - 2.35), pt.y() - (s * 0.85) * cos(a - 2.35)),
+                ])
+                p.save()
+                p.setBrush(QColor(56, 189, 248, 80))
+                p.setPen(QPen(QColor(56, 189, 248, 240), 1.8))
+                p.drawPolygon(arrow)
+                p.setFont(mono_font(7, bold=True))
+                p.drawText(QPointF(pt.x() + 11.0, pt.y() + 3.0), "CAR")
+                p.restore()
+
+    def _draw_frame_badge(self, p: QPainter, pal: dict) -> None:
+        """在 PPI 顶部角标清晰标明当前坐标参考系（BODY FRAME / WORLD FRAME）。"""
+        p.save()
+        p.setFont(mono_font(8, bold=True))
+        if self._world_frame:
+            if self._carrier_pose is not None:
+                txt = (
+                    f"WORLD FRAME · ({self._carrier_pose.x:.1f}, {self._carrier_pose.y:.1f})m "
+                    f"{self._carrier_pose.yaw_deg:05.1f}°"
+                )
+            else:
+                txt = "WORLD FRAME"
+            fg = QColor(56, 189, 248, 245)
+            border = QColor(56, 189, 248, 190)
+        else:
+            txt = "BODY FRAME"
+            fg = QColor(*pal["text"])
+            border = QColor(*pal["grid"])
+        if self.show_trails:
+            txt += " · T-TRAIL" if self.trail_mode == "true" else " · R-TRAIL"
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(txt)
+        bx, by = 10.0, 10.0
+        bg = QColor(*pal["bg"])
+        bg.setAlpha(215)
+        p.setBrush(bg)
+        p.setPen(QPen(border, 1.0))
+        p.drawRoundedRect(QRectF(bx, by, tw + 14.0, 20.0), 4.0, 4.0)
+        p.setPen(QPen(fg))
+        p.drawText(QPointF(bx + 7.0, by + 14.0), txt)
+        p.restore()
+
+    def _is_auto_acquire_zone(self, rid: str, item: tuple) -> bool:
+        if str(rid) in self._auto_acquire_zone_ids:
+            return True
+        if len(item) >= 6 and bool(item[5]):
+            return True
+        if len(item) == 4 and bool(item[3]) and isinstance(item[0], (list, tuple)):
+            return True
+        return False
+
+    def _point_in_auto_acq_zone(self, tx: float, ty: float) -> bool:
+        for z in self._zones:
+            rid = str(z[4]) if len(z) > 4 else ""
+            if not self._is_auto_acquire_zone(rid, z):
+                continue
+            cx_z, cy_z, r_z = float(z[0]), float(z[1]), float(z[2])
+            if hypot(tx - cx_z, ty - cy_z) <= r_z:
+                return True
+        for pz in self._poly_zones:
+            pts, _lvl, rid = pz[0], pz[1], pz[2]
+            if self._is_auto_acquire_zone(str(rid), pz) and point_in_polygon(tx, ty, pts):
+                return True
+        return False
+
     def _draw_zones(self, p: QPainter, cx, cy, R, pal) -> None:
         if not self.show_zones or (not self._zones and not self._poly_zones):
             return
@@ -414,18 +626,24 @@ class PPIWidget(QWidget):
         p.setFont(mono_font(8))
         for z in self._zones:
             x, y, r, level = z[0], z[1], z[2], z[3]
-            rid = z[4] if len(z) > 4 else ""
+            rid = str(z[4]) if len(z) > 4 else ""
             if self._zone_op and self._zone_op[1] == rid:
                 x, y, r = self._zone_op[2], self._zone_op[3], self._zone_op[4]
             rr = hypot(x, y)
             ctr = self._pt(cx, cy, rr / rmax * R, atan2(x, y))
             rad = max(3.0, r / rmax * R)
-            col = colors.get(level, colors["warn"])
+            auto_acq = self._is_auto_acquire_zone(rid, z)
+            col = QColor(56, 189, 248, 220) if auto_acq else colors.get(level, colors["warn"])
             selected = bool(rid) and rid == self._zone_selected
+            p.setBrush(QColor(56, 189, 248, 26) if auto_acq else Qt.NoBrush)
             p.setPen(QPen(QColor(255, 190, 80) if selected else col,
-                          2.4 if selected else 1.2,
-                          Qt.SolidLine if selected else Qt.DashLine))
+                          2.4 if selected else (1.8 if auto_acq else 1.2),
+                          Qt.SolidLine if (selected or auto_acq) else Qt.DashLine))
             p.drawEllipse(ctr, rad, rad)
+            p.setBrush(Qt.NoBrush)
+            if auto_acq:
+                p.setPen(QPen(QColor(56, 189, 248, 235)))
+                p.drawText(QPointF(ctr.x() - 28.0, ctr.y() - rad - 4.0), "AUTO-ACQ")
             # 圆心画个小十字；编辑模式下在边缘画拖拽手柄
             p.setPen(QPen(col, 1))
             p.drawLine(QPointF(ctr.x() - 3, ctr.y()), QPointF(ctr.x() + 3, ctr.y()))
@@ -434,19 +652,26 @@ class PPIWidget(QWidget):
                 p.setBrush(QColor(255, 190, 80))
                 p.drawEllipse(QPointF(ctr.x() + rad, ctr.y()), 4.0, 4.0)
                 p.setBrush(Qt.NoBrush)
-        for pts, level, rid in self._poly_zones:
+        for pz in self._poly_zones:
+            pts, level, rid = pz[0], pz[1], pz[2]
             if len(pts) < 3:
                 continue
             s_rid = str(rid)
             live_pts = self._poly_op[2] if (self._poly_op and self._poly_op[0] == s_rid) else pts
             scr_pts = [self._pt(cx, cy, hypot(x, y) / rmax * R, atan2(x, y)) for x, y in live_pts]
             poly = QPolygonF(scr_pts)
-            col = colors.get(level, colors["warn"])
+            auto_acq = self._is_auto_acquire_zone(s_rid, pz)
+            col = QColor(56, 189, 248, 220) if auto_acq else colors.get(level, colors["warn"])
             selected = bool(s_rid) and s_rid == self._zone_selected
+            p.setBrush(QColor(56, 189, 248, 24) if auto_acq else Qt.NoBrush)
             p.setPen(QPen(QColor(255, 190, 80) if selected else col,
-                          2.2 if selected else 1.4,
-                          Qt.SolidLine if selected else Qt.DashLine))
+                          2.2 if selected else (1.8 if auto_acq else 1.4),
+                          Qt.SolidLine if (selected or auto_acq) else Qt.DashLine))
             p.drawPolygon(poly)
+            p.setBrush(Qt.NoBrush)
+            if auto_acq and scr_pts:
+                p.setPen(QPen(QColor(56, 189, 248, 235)))
+                p.drawText(QPointF(scr_pts[0].x() - 20.0, scr_pts[0].y() - 6.0), "AUTO-ACQ")
             if self.zone_mode or selected:
                 p.setBrush(QColor(255, 190, 80))
                 p.setPen(QPen(QColor(40, 40, 40), 1))
@@ -743,6 +968,10 @@ class PPIWidget(QWidget):
                     p.drawLine(QPointF(x0, y0 - sy * 5), QPointF(x0, y0))
                     p.drawLine(QPointF(x0, y0), QPointF(x0 - sx * 5, y0))
                 p.drawLine(QPointF(cx, cy), QPointF(x, y))
+            elif self.show_zones and self._point_in_auto_acq_zone(t.x, t.y):
+                p.setPen(QPen(QColor(56, 189, 248, 230), 1.3))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPointF(x, y), 7.5, 7.5)
 
             p.setPen(QPen(col, 1.3))
             p.setBrush(Qt.NoBrush)
@@ -872,7 +1101,8 @@ class PPIWidget(QWidget):
         cx, cy, R = self._geometry()
         offpx, offpy = self._zone_offset_px(cx, cy, R)
         rmax = max(1e-6, self._caps.range_max)
-        for pts, _level, rid in reversed(self._poly_zones):
+        for pz in reversed(self._poly_zones):
+            pts, _level, rid = pz[0], pz[1], pz[2]
             s_rid = str(rid)
             for idx, (vx, vy) in enumerate(pts):
                 sp = self._pt(cx, cy, hypot(vx, vy) / rmax * R, atan2(vx, vy))
@@ -1118,7 +1348,8 @@ class PPIWidget(QWidget):
                 best, best_r = str(rid), r
         if best:
             return best
-        for pts, _level, rid in self._poly_zones:
+        for pz in self._poly_zones:
+            pts, _level, rid = pz[0], pz[1], pz[2]
             if len(pts) < 3:
                 continue
             poly = QPolygonF([

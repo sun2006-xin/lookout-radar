@@ -112,6 +112,116 @@ def _local_noise_std(x: np.ndarray, guard: int = 2, train: int = 5) -> np.ndarra
     return np.sqrt(var).astype(np.float32)
 
 
+def apply_video_conditioning(
+    scan: np.ndarray,
+    r_axis: np.ndarray | None,
+    gain: float = 1.0,
+    stc: float = 0.0,
+    ftc: float = 0.0,
+) -> np.ndarray:
+    """物理级视频信号调理（在 CFAR 检测前作用于原始强度矩阵）。
+
+    - gain: 幅度增益 (>0)
+    - stc:  近距灵敏度时间控制（按相对距离指数衰减近程强杂波，保留远端能量）
+    - ftc:  沿距离维快速时间常数高通/局部背景抑制（抑平缓雨雪杂波，保留突变脉冲前沿）
+    """
+    g = max(1e-3, float(gain))
+    stc_val = float(np.clip(stc, 0.0, 1.0))
+    ftc_val = float(np.clip(ftc, 0.0, 1.0))
+    if abs(g - 1.0) <= 1e-6 and stc_val <= 1e-6 and ftc_val <= 1e-6:
+        return np.asarray(scan, dtype=np.float32)
+
+    out = np.asarray(scan, dtype=np.float32).copy()
+    if out.size == 0:
+        return out
+
+    if abs(g - 1.0) > 1e-6:
+        out *= g
+
+    n_rng = out.shape[-1]
+    if stc_val > 1e-6 and n_rng > 0:
+        if r_axis is not None and r_axis.size == n_rng and r_axis.size > 1:
+            r = np.asarray(r_axis, dtype=np.float32)
+            r_min = float(np.min(r))
+            r_span = float(np.max(r) - r_min)
+            u = (
+                np.clip((r - r_min) / r_span, 0.0, 1.0)
+                if r_span > 1e-6
+                else np.linspace(0.0, 1.0, n_rng, dtype=np.float32)
+            )
+        else:
+            u = np.linspace(0.0, 1.0, n_rng, dtype=np.float32)
+        att = np.clip(1.0 - stc_val * np.exp(-u / 0.42), 0.05, 1.0).astype(np.float32)
+        out *= att
+
+    if ftc_val > 1e-6 and n_rng >= 2:
+        half = min(4, max(1, n_rng // 2))
+        pad_cfg = ((0, 0),) * (out.ndim - 1) + ((half, half),)
+        padded = np.pad(out, pad_cfg, mode="edge")
+        cs = np.zeros((*out.shape[:-1], padded.shape[-1] + 1), dtype=np.float64)
+        np.cumsum(padded, axis=-1, out=cs[..., 1:])
+        win_sum = cs[..., 2 * half + 1:] - cs[..., :n_rng]
+        local_bg = ((win_sum - out) / float(2 * half)).astype(np.float32)
+        out = np.maximum(0.0, out - ftc_val * local_bg)
+
+    return np.clip(out, 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def _cfar_threshold_map(
+    scan: np.ndarray,
+    az_axis: np.ndarray | None,
+    threshold: float = 0.30,
+    floor: float = 0.15,
+    cfar_mode: str = "ca",
+) -> tuple[np.ndarray, np.ndarray | float, np.ndarray | float, np.ndarray, bool]:
+    """计算二维 CFAR 背景、净分数、动态门限与 2D 门限包络。"""
+    wrap_az = False
+    if az_axis is not None and az_axis.size >= 16:
+        span_rad = float(abs(az_axis[-1] - az_axis[0]))
+        wrap_az = span_rad >= radians(340.0)
+    pad_az = 6 if wrap_az else 0
+    work = np.pad(scan, ((pad_az, pad_az), (0, 0)), mode="wrap") if pad_az else scan
+
+    mode = (cfar_mode or "ca").lower()
+    if mode == "os":
+        bg_w = _os_cfar_background(work)
+    elif mode in ("go", "auto"):
+        bg_w = _go_cfar_background(work)
+    else:
+        bg_w = _cfar_background(work)
+    bg = bg_w[pad_az:pad_az + scan.shape[0], :] if pad_az else bg_w
+    score = scan - bg
+
+    if mode == "auto":
+        # 用 guard=3, train=6 避免宽波束目标自身旁瓣抬高局部标准差
+        sig_w = _local_noise_std(work, guard=3, train=6)
+        sigma = sig_w[pad_az:pad_az + scan.shape[0], :] if pad_az else sig_w
+        eff_thr: np.ndarray | float = np.clip(0.06 + 3.8 * sigma, 0.09, 0.85)
+        eff_floor: np.ndarray | float = np.clip(bg + 3.0 * sigma, 0.08, 0.85)
+        thresh_2d = np.maximum(bg + eff_thr, eff_floor)
+    else:
+        eff_thr = threshold
+        eff_floor = floor
+        thresh_2d = np.maximum(bg + threshold, floor)
+    return score, eff_thr, eff_floor, thresh_2d, wrap_az
+
+
+def compute_cfar_envelope(
+    frame: RadarFrame,
+    threshold: float = 0.30,
+    floor: float = 0.15,
+    cfar_mode: str = "ca",
+) -> np.ndarray | None:
+    """提取 1D 距离向 CFAR 检测门限包络，供 AScopeWidget 叠加展示。"""
+    if not frame.has_scan:
+        return None
+    scan = frame.scan.astype(np.float32, copy=False)
+    _, _, _, thresh_2d, _ = _cfar_threshold_map(
+        scan, frame.az_axis, threshold=threshold, floor=floor, cfar_mode=cfar_mode
+    )
+    return np.clip(thresh_2d.max(axis=0), 0.0, 1.0).astype(np.float32)
+
+
 def detect_targets(
     frame: RadarFrame,
     threshold: float = 0.30,
@@ -134,32 +244,14 @@ def detect_targets(
         return []
 
     scan = frame.scan.astype(np.float32, copy=False)
-    wrap_az = False
-    if frame.az_axis is not None and frame.az_axis.size >= 16:
-        span_rad = float(abs(frame.az_axis[-1] - frame.az_axis[0]))
-        wrap_az = span_rad >= radians(340.0)
-    pad_az = 6 if wrap_az else 0
-    work = np.pad(scan, ((pad_az, pad_az), (0, 0)), mode="wrap") if pad_az else scan
+    score, eff_thr, eff_floor, thresh_2d, wrap_az = _cfar_threshold_map(
+        scan, frame.az_axis, threshold=threshold, floor=floor, cfar_mode=cfar_mode
+    )
+    if frame.meta is None:
+        frame.meta = {}
+    frame.meta["cfar_envelope"] = np.clip(thresh_2d.max(axis=0), 0.0, 1.0).astype(np.float32)
 
-    mode = (cfar_mode or "ca").lower()
-    if mode == "os":
-        bg_w = _os_cfar_background(work)
-    elif mode in ("go", "auto"):
-        bg_w = _go_cfar_background(work)
-    else:
-        bg_w = _cfar_background(work)
-    bg = bg_w[pad_az:pad_az + scan.shape[0], :] if pad_az else bg_w
-
-    score = scan - bg
-    if mode == "auto":
-        # 用 guard=3, train=6 避免宽波束目标自身旁瓣抬高局部标准差
-        sig_w = _local_noise_std(work, guard=3, train=6)
-        sigma = sig_w[pad_az:pad_az + scan.shape[0], :] if pad_az else sig_w
-        eff_thr = np.clip(0.06 + 3.8 * sigma, 0.09, 0.85)
-        eff_floor = np.clip(bg + 3.0 * sigma, 0.08, 0.85)
-        mask = (score > eff_thr) & (scan > eff_floor)
-    else:
-        mask = (score > threshold) & (scan > floor)
+    mask = (score > eff_thr) & (scan > eff_floor)
     if frame.r_axis is not None:
         mask &= frame.r_axis[None, :] >= 0.0
     if az_indices is not None:
@@ -346,9 +438,14 @@ def normalize(
     calib: SweepCalib | None = None,
     pose: CarrierPose | None = None,
     world_frame: bool = False,
+    gain: float = 1.0,
+    stc: float = 0.0,
+    ftc: float = 0.0,
 ) -> RadarFrame:
     """把驱动交上来的帧整理成"两种原料都齐"的状态。"""
     if frame.has_scan:
+        if frame.meta is None:
+            frame.meta = {}
         # 裁掉无效量程，避免界面按 6m 画却只有 3m 数据
         if frame.r_axis is not None and frame.r_axis.size > 1:
             keep = frame.r_axis <= caps.range_max * 1.02
@@ -361,6 +458,14 @@ def normalize(
                 frame.r_axis = frame.r_axis[keep]
         if frame.az_axis is None:
             frame.az_axis = np.zeros(frame.scan.shape[0], dtype=np.float32)
+
+        cond_active = abs(float(gain) - 1.0) > 1e-6 or float(stc) > 1e-6 or float(ftc) > 1e-6
+        if cond_active and not frame.meta.get("_video_conditioned"):
+            frame.scan = apply_video_conditioning(
+                frame.scan, frame.r_axis, gain=gain, stc=stc, ftc=ftc
+            )
+            frame.meta["_video_conditioned"] = True
+
         if not frame.has_targets:
             fresh = frame.meta.get("fresh_az")
             frame.targets = detect_targets(
@@ -370,6 +475,10 @@ def normalize(
                 az_indices=fresh if isinstance(fresh, tuple) else None,
                 cfar_mode=cfar_mode,
             )
+        elif "cfar_envelope" not in frame.meta:
+            env = compute_cfar_envelope(frame, threshold=threshold, cfar_mode=cfar_mode)
+            if env is not None:
+                frame.meta["cfar_envelope"] = env
         return _apply_calib_and_pose(frame, calib, pose, world_frame)
 
     if frame.has_targets:

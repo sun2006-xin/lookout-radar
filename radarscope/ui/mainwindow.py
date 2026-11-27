@@ -21,9 +21,11 @@ from PyQt5.QtWidgets import (
     QToolBar, QVBoxLayout, QWidget,
 )
 
+from math import hypot
+
 from ..core import cpa, pipeline
 from ..core.aisfeed import AisFeed
-from ..core.calibration import SweepCalib
+from ..core.calibration import CarrierPose, SweepCalib
 from ..core.forwarder import Forwarder
 from ..core.nmea_nav import NmeaOwnShip
 from ..core.alarm import DEFAULT_RULES, AlarmEngine, merge_rules, rules_from_json
@@ -170,6 +172,11 @@ class MainWindow(ConnectionController, ExportController,
         self._tm_t = 0.0
         self._sweep_calib = SweepCalib()
         self._world_frame = False
+        self._video_gain = 1.0
+        self._video_stc = 0.0
+        self._video_ftc = 0.0
+        self._carrier_pose: CarrierPose | None = None
+        self._carrier_trail: list[tuple[float, float]] = []
         self._link_t = 0.0
 
         self._build_ui()
@@ -430,14 +437,30 @@ class MainWindow(ConnectionController, ExportController,
         self.thr_spin.setValue(0.30)
         self.thr_spin.valueChanged.connect(self._on_threshold_changed)
 
-        # 显示增益：对已解析的矩阵做后处理，不涉及设备控制。
-        # 真实雷达的 STC/FTC 要在设备侧下发参数，那是另一件事。
+        # 物理信号调理（Gain / STC / FTC）：同步下发设备侧并在上位机 CFAR 前执行真实物理抑制
         self.gain_spin = QDoubleSpinBox()
-        self.gain_spin.setRange(0.2, 4.0)
+        self.gain_spin.setRange(0.1, 6.0)
         self.gain_spin.setSingleStep(0.1)
         self.gain_spin.setValue(1.0)
-        self.gain_spin.setDecimals(1)
-        self.gain_spin.setToolTip("显示增益：放大弱回波（只影响显示，不改变检测门限）")
+        self.gain_spin.setDecimals(2)
+        self.gain_spin.setToolTip("前端/视频增益：同步下发设备并作用于 CFAR 前物理调理")
+        self.gain_spin.valueChanged.connect(self._on_video_control_changed)
+
+        self.stc_spin = QDoubleSpinBox()
+        self.stc_spin.setRange(0.0, 1.0)
+        self.stc_spin.setSingleStep(0.05)
+        self.stc_spin.setValue(0.0)
+        self.stc_spin.setDecimals(2)
+        self.stc_spin.setToolTip("STC 近距灵敏度时间控制：衰减近程海/地强杂波，保留远端目标能量")
+        self.stc_spin.valueChanged.connect(self._on_video_control_changed)
+
+        self.ftc_spin = QDoubleSpinBox()
+        self.ftc_spin.setRange(0.0, 0.9)
+        self.ftc_spin.setSingleStep(0.05)
+        self.ftc_spin.setValue(0.0)
+        self.ftc_spin.setDecimals(2)
+        self.ftc_spin.setToolTip("FTC 快速时间常数：沿距离维高通抑制平缓雨雪杂波，保留目标回波前沿")
+        self.ftc_spin.valueChanged.connect(self._on_video_control_changed)
 
         self.pal_combo = QComboBox()
         for key, pal in PALETTES.items():
@@ -612,7 +635,9 @@ class MainWindow(ConnectionController, ExportController,
         form.addRow("采集模式", self.mode_combo)
         form.addRow("检测算法", self.cfar_combo)
         form.addRow("检测门限", self.thr_spin)
-        form.addRow("显示增益", self.gain_spin)
+        form.addRow("前端增益 (Gain)", self.gain_spin)
+        form.addRow("近距抑制 (STC)", self.stc_spin)
+        form.addRow("雨雪高通 (FTC)", self.ftc_spin)
         form.addRow("界面主题", self.theme_combo)
         form.addRow("雷达配色", self.pal_combo)
         form.addRow("界面语言", self.lang_combo)
@@ -785,6 +810,29 @@ class MainWindow(ConnectionController, ExportController,
         m_view.addAction("清除自绘警戒区", self._clear_user_zones)
         m_view.addAction("清除 EBL", lambda: self.ppi.set_ebl(None))
         m_view.addAction("清除测距读数", self.ppi.clear_probe)
+
+        m_trail = m_view.addMenu("PPI 尾迹模式")
+        trail_grp = QActionGroup(self)
+        trail_grp.setExclusive(True)
+        for tmode, tlabel in (("true", "真运动尾迹 (True Trail)"), ("relative", "相对运动尾迹 (Relative Trail)")):
+            tact = QAction(tlabel, self)
+            tact.setCheckable(True)
+            tact.setChecked(tmode == getattr(self.ppi, "trail_mode", "true"))
+            tact.triggered.connect(lambda _c=False, m=tmode: self._set_trail_mode(m))
+            trail_grp.addAction(tact)
+            m_trail.addAction(tact)
+
+        m_pers = m_view.addMenu("PPI 物理余晖半衰期")
+        pers_grp = QActionGroup(self)
+        pers_grp.setExclusive(True)
+        for psec, plabel in ((0.5, "短余晖 (0.5 s)"), (1.1, "标准余晖 (1.1 s)"),
+                             (2.5, "长余晖 (2.5 s)"), (5.0, "超长余晖 (5.0 s)")):
+            pact = QAction(plabel, self)
+            pact.setCheckable(True)
+            pact.setChecked(abs(psec - 1.1) < 1e-3)
+            pact.triggered.connect(lambda _c=False, s=psec: self._set_persistence_seconds(s))
+            pers_grp.addAction(pact)
+            m_pers.addAction(pact)
 
         act_near = QAction("双量程窗口（近距）", self)
         act_near.setCheckable(True)
@@ -1121,14 +1169,27 @@ class MainWindow(ConnectionController, ExportController,
         self.tracker.merge_m = max(0.6, min(600.0, rm * 0.025))
 
     def _on_threshold_changed(self, v: float) -> None:
-        self._thresh = float(v)
-        self.ascope.set_threshold(self._thresh)
+        with self._bg_lock:
+            self._thresh = float(v)
+        self.ascope.set_threshold(float(v))
 
     def _on_cfar_changed(self) -> None:
-        self._cfar_mode = str(self.cfar_combo.currentData() or "auto")
-        self.settings.setValue("cfar_mode", self._cfar_mode)
+        mode = str(self.cfar_combo.currentData() or "auto")
+        with self._bg_lock:
+            self._cfar_mode = mode
+        self.settings.setValue("cfar_mode", mode)
         self._update_status_telemetry()
         self.log.push("info", f"检测算法：{self.cfar_combo.currentText()}")
+
+    def _set_trail_mode(self, mode: str) -> None:
+        for w in (self.ppi, self.ppi2):
+            w.set_trail_mode(mode)
+        self.log.push("info", f"PPI 尾迹模式：{'真运动 (True)' if mode == 'true' else '相对运动 (Relative)'}")
+
+    def _set_persistence_seconds(self, sec: float) -> None:
+        for w in (self.ppi, self.ppi2):
+            w.set_persistence_seconds(sec)
+        self.log.push("info", f"PPI 物理余晖半衰期：{sec:.1f} s")
 
     def _on_lang_changed(self) -> None:
         from ..core.i18n import set_lang, tr
@@ -1267,17 +1328,162 @@ class MainWindow(ConnectionController, ExportController,
         with self._bg_lock:
             return self._sweep_calib, bool(self._world_frame)
 
+    def _get_video_control(self) -> tuple[float, float, float]:
+        """向后台 ReaderThread 提供线程安全的 (gain, stc, ftc) 参数快照。"""
+        with self._bg_lock:
+            return float(self._video_gain), float(self._video_stc), float(self._video_ftc)
+
+    def _on_video_control_changed(self, *_args) -> None:
+        self.set_video_control(
+            gain=float(self.gain_spin.value()),
+            stc=float(self.stc_spin.value()),
+            ftc=float(self.ftc_spin.value()),
+        )
+
+    def set_video_control(
+        self,
+        gain: float | None = None,
+        stc: float | None = None,
+        ftc: float | None = None,
+        *,
+        sync_driver: bool = True,
+    ) -> bool:
+        """同步更新上位机物理 STC/FTC 参数并双向透传给支持下行控制的设备驱动。"""
+        with self._bg_lock:
+            g = max(0.1, min(6.0, float(self._video_gain if gain is None else gain)))
+            s = max(0.0, min(1.0, float(self._video_stc if stc is None else stc)))
+            f = max(0.0, min(0.9, float(self._video_ftc if ftc is None else ftc)))
+            self._video_gain, self._video_stc, self._video_ftc = g, s, f
+
+        for sp, val in (
+            (getattr(self, "gain_spin", None), g),
+            (getattr(self, "stc_spin", None), s),
+            (getattr(self, "ftc_spin", None), f),
+        ):
+            if sp is not None and abs(sp.value() - val) > 1e-4:
+                sp.blockSignals(True)
+                sp.setValue(val)
+                sp.blockSignals(False)
+
+        lc = getattr(self, "link_console", None)
+        drv = getattr(self, "driver", None)
+        drv_ok = True
+        if sync_driver and drv is not None and bool(getattr(drv, "supports_control", False)):
+            try:
+                drv_ok = bool(drv.set_control(gain=g, stc=s, ftc=f))
+            except Exception as exc:
+                self.log.push("warn", f"设备 STC/FTC 下发异常：{type(exc).__name__}: {exc}")
+                if lc is not None:
+                    lc.set_cmd_status(f"{type(exc).__name__}: {exc}")
+                    lc.append_tx_log(f"CTRL 失败：{exc}")
+                self._update_status_telemetry()
+                return False
+
+            st_txt = ""
+            if hasattr(drv, "control_state"):
+                try:
+                    st = drv.control_state() or {}
+                    st_txt = str(st.get("last_cmd_status", "") or "")
+                except Exception:
+                    st_txt = ""
+            if drv_ok:
+                self.log.push("ok", f"设备参数已下发：gain={g:.2f}, stc={s:.2f}, ftc={f:.2f}")
+                if lc is not None:
+                    lc.append_tx_log(f"CTRL OK: G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+                    lc.set_cmd_status(st_txt or f"ok:G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+            else:
+                reason = st_txt or "驱动未接收参数"
+                self.log.push("info", f"上位机物理调理生效（设备回执：{reason}）")
+                if lc is not None:
+                    lc.append_tx_log(f"CTRL 本地调理 (设备={reason}): G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+                    lc.set_cmd_status(f"本地 G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+        elif lc is not None:
+            lc.append_tx_log(f"CTRL (本地物理调理): G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+            lc.set_cmd_status(f"本地 G={g:.2f} STC={s:.2f} FTC={f:.2f}")
+
+        self._update_status_telemetry()
+        return drv_ok
+
     def _on_calib_changed(self, calib: SweepCalib, world_frame: bool) -> None:
         """同步链路控制台微调的舵机回差/安装偏置与世界坐标模式。"""
         with self._bg_lock:
             self._sweep_calib = calib
             self._world_frame = bool(world_frame)
+            if not world_frame:
+                self._carrier_trail.clear()
+            pose = self._carrier_pose
+            trail = list(self._carrier_trail) if world_frame else None
+        self.ppi.set_carrier_state(pose, bool(world_frame), trail_xy=trail)
+        if self.dock_near.isVisible():
+            self.ppi2.set_carrier_state(pose, bool(world_frame), trail_xy=trail)
+
+    @staticmethod
+    def _translate_redetected_targets(
+        frame, calib: SweepCalib | None, pose: CarrierPose | None, world_frame: bool
+    ) -> None:
+        """杂波图重检目标时保持与 _apply_calib_and_pose 一致的平移稳态（不重复旋转 az_axis）。"""
+        if not frame.targets:
+            return
+        applied = frame.meta.get("_calib_pose_applied") if isinstance(frame.meta, dict) else None
+        if not applied:
+            return
+        eff_pose = pose
+        if eff_pose is None and world_frame and isinstance(frame.meta, dict):
+            raw_pose = frame.meta.get("carrier_pose")
+            if isinstance(raw_pose, CarrierPose):
+                eff_pose = raw_pose
+            elif isinstance(raw_pose, dict):
+                eff_pose = CarrierPose.from_dict(raw_pose)
+
+        ox, oy = 0.0, 0.0
+        use_calib = calib is not None and (applied is True or applied.get("calib"))
+        use_world = bool(world_frame and eff_pose is not None and (applied is True or applied.get("world")))
+        if use_calib and calib is not None:
+            if use_world and eff_pose is not None:
+                from ..core.fusion import SensorSpec, local_to_global
+                ox, oy = local_to_global(
+                    calib.mount_dx_m, calib.mount_dy_m,
+                    SensorSpec(name="", x=eff_pose.x, y=eff_pose.y, bearing_deg=eff_pose.yaw_deg),
+                )
+            else:
+                ox, oy = float(calib.mount_dx_m), float(calib.mount_dy_m)
+        elif use_world and eff_pose is not None:
+            ox, oy = float(eff_pose.x), float(eff_pose.y)
+
+        if abs(ox) > 1e-9 or abs(oy) > 1e-9:
+            from dataclasses import replace
+            frame.targets = [replace(t, x=t.x + ox, y=t.y + oy) for t in frame.targets]
 
     def _process_frame_bg(self, f):
-        """在 ReaderThread 后台线程完成掩膜/杂波图抑制与电子站干扰合成，真正解除主线程阻塞。"""
+        """在 ReaderThread 后台线程完成物理调理/掩膜/杂波图抑制与电子站干扰合成，真正解除主线程阻塞。"""
         now = f.timestamp or time.monotonic()
         dt = (now - getattr(self, "_bg_last_ts", 0.0)) if getattr(self, "_bg_last_ts", 0.0) else 0.1
         self._bg_last_ts = now
+        with self._bg_lock:
+            calib_val = self._sweep_calib
+            world_flag = bool(self._world_frame)
+            pose_val = self._carrier_pose
+            g, s, ftc = self._video_gain, self._video_stc, self._video_ftc
+            thresh_val = float(self._thresh)
+            cfar_val = str(self._cfar_mode)
+
+        if f.meta is None:
+            f.meta = {}
+        if not f.meta.get("_normalized"):
+            f = pipeline.normalize(
+                f,
+                self.caps,
+                threshold=thresh_val,
+                cfar_mode=cfar_val,
+                calib=calib_val,
+                pose=pose_val,
+                world_frame=world_flag,
+                gain=g,
+                stc=s,
+                ftc=ftc,
+            )
+            f.meta["_normalized"] = True
+
         with self._bg_lock:
             if self.land_mask.enabled and f.has_scan:
                 f = self.land_mask.apply(f)
@@ -1285,13 +1491,14 @@ class MainWindow(ConnectionController, ExportController,
                 f = self.clutter_map.apply(f)
                 if self.clutter_map.frames >= self.clutter_map.warmup:
                     f.targets = pipeline.detect_targets(
-                        f, threshold=self._thresh,
+                        f, threshold=thresh_val,
                         max_targets=max(8, self.caps.max_targets or 8),
-                        cfar_mode=self._cfar_mode,
+                        cfar_mode=cfar_val,
                     )
+                    self._translate_redetected_targets(f, calib_val, pose_val, world_flag)
             if self.sim_station.active():
                 f = self.sim_station.merge_into_frame(
-                    f, self.caps, dt, threshold=self._thresh, cfar_mode=self._cfar_mode
+                    f, self.caps, dt, threshold=thresh_val, cfar_mode=cfar_val
                 )
         f.meta["_bg_processed"] = True
         return f
@@ -1304,9 +1511,11 @@ class MainWindow(ConnectionController, ExportController,
         else:
             try:
                 calib_val, world_flag = self._get_calib_and_world()
+                g, s, ftc = self._get_video_control()
                 f = pipeline.normalize(
                     frame, self.caps, threshold=self._thresh, cfar_mode=self._cfar_mode,
-                    calib=calib_val, world_frame=world_flag,
+                    calib=calib_val, pose=self._carrier_pose, world_frame=world_flag,
+                    gain=g, stc=s, ftc=ftc,
                 )
             except Exception as exc:
                 self._log_level("warn", f"数据解析异常（已跳过该帧）：{exc}")
@@ -1376,10 +1585,38 @@ class MainWindow(ConnectionController, ExportController,
 
         all_tracks = self.tracker.tracks
 
-        # ---- 显示增益：只放大显示，不动检测门限 ----
-        g = float(self.gain_spin.value())
-        if abs(g - 1.0) > 1e-3 and f.scan is not None:
-            f.scan = np.clip(f.scan * g, 0.0, 1.0)
+        # ---- 物理增益兜底：仅当未经过 pipeline 视频调理时做显示缩放 ----
+        g_disp, _, _ = self._get_video_control()
+        if abs(g_disp - 1.0) > 1e-3 and f.scan is not None and not (
+            isinstance(f.meta, dict) and f.meta.get("_video_conditioned")
+        ):
+            f.scan = np.clip(f.scan * g_disp, 0.0, 1.0)
+
+        # ---- 同步载体位姿与坐标稳态到 PPI ----
+        raw_pose = f.meta.get("carrier_pose") if isinstance(f.meta, dict) else None
+        if raw_pose is not None:
+            pose_obj = (
+                raw_pose
+                if isinstance(raw_pose, CarrierPose)
+                else (CarrierPose.from_dict(raw_pose) if isinstance(raw_pose, dict) else None)
+            )
+            if pose_obj is not None:
+                with self._bg_lock:
+                    self._carrier_pose = pose_obj
+                    if self._world_frame:
+                        px, py = float(pose_obj.x), float(pose_obj.y)
+                        if not self._carrier_trail or hypot(
+                            px - self._carrier_trail[-1][0], py - self._carrier_trail[-1][1]
+                        ) > 1e-3:
+                            self._carrier_trail.append((px, py))
+                            if len(self._carrier_trail) > 300:
+                                self._carrier_trail = self._carrier_trail[-300:]
+
+        with self._bg_lock:
+            wf_now = bool(self._world_frame)
+            pose_now = self._carrier_pose
+            trail_now = list(self._carrier_trail) if wf_now else None
+        self.ppi.set_carrier_state(pose_now, wf_now, trail_xy=trail_now)
 
         # ---- CPA/TCPA：防撞用的最近会遇距离与时间 ----
         self._cpa = cpa.evaluate(all_tracks, float(self.speed_spin.value()),
@@ -1668,6 +1905,11 @@ class MainWindow(ConnectionController, ExportController,
             bits.append(tr("杂波抑制"))
         if self.land_mask.enabled:
             bits.append(tr("陆地掩膜"))
+        _, stc_v, ftc_v = self._get_video_control()
+        if stc_v > 1e-3:
+            bits.append(f"STC:{stc_v:.2f}")
+        if ftc_v > 1e-3:
+            bits.append(f"FTC:{ftc_v:.2f}")
         if self.sim_station.jam_mode != "none":
             bits.append(f"干扰:{self.sim_station.jam_mode.upper()}")
         if self.map_layer is not None and self.map_layer.enabled:
@@ -1727,14 +1969,21 @@ class MainWindow(ConnectionController, ExportController,
     def _open_control(self) -> None:
         drv = self.driver
         supported = bool(drv is not None and getattr(drv, "supports_control", False))
-        dlg = ControlDialog(supported, drv.control_state() if drv else {}, self)
-        if dlg.exec_() != QDialog.Accepted or drv is None:
+        g, s, f = self._get_video_control()
+        state = {"gain": g, "stc": s, "ftc": f}
+        if drv is not None and hasattr(drv, "control_state"):
+            try:
+                drv_state = drv.control_state() or {}
+                for k in ("gain", "stc", "ftc"):
+                    if k in drv_state and abs(state[k] - (1.0 if k == "gain" else 0.0)) <= 1e-6:
+                        state[k] = float(drv_state[k])
+            except Exception as exc:
+                LOG.debug("读取驱动控制状态失败：%s", exc)
+        dlg = ControlDialog(supported, state, self)
+        if dlg.exec_() != QDialog.Accepted:
             return
-        ok = drv.set_control(**dlg.values())
-        if ok:
-            self.log.push("ok", f"设备参数已下发：{dlg.values()}")
-        else:
-            self.log.push("warn", "设备拒绝了下发（驱动未实现 set_control）")
+        vals = dlg.values()
+        self.set_video_control(gain=vals["gain"], stc=vals["stc"], ftc=vals["ftc"])
 
     def _apply_native_style(self) -> None:
         if enable_dark_titlebar(int(self.winId()), is_dark_theme(self._theme)):

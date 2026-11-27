@@ -52,20 +52,16 @@ class ControlDialog(QDialog):
         self.lbl.setWordWrap(True)
         self.lbl.setStyleSheet("color:#8FA396;font-size:12px;")
         if supported:
-            self.lbl.setText("这些参数会下发到设备。STC 压制近处强杂波，"
-                             "FTC 抹掉低于门限的弱回波（去雨雪/噪声）。")
+            self.lbl.setText("这些参数会下发到设备并同步作用于上位机物理信号调理。"
+                             "STC 压制近处强杂波，FTC 抑制平缓雨雪/噪声背景。")
         else:
-            self.lbl.setText("⚠ 当前设备不支持下行控制（协议只读）。\n"
-                             "模拟器支持这些参数，可以先在模拟器上看效果；\n"
-                             "真雷达需要驱动实现 set_control() 把参数编码成指令发出去。")
-            for w in (self.sp_gain, self.sp_stc, self.sp_ftc):
-                w.setEnabled(False)
+            self.lbl.setText("⚠ 当前设备不支持硬件下行控制（协议只读）。\n"
+                             "确定后将启用上位机物理级信号调理 (Gain / STC / FTC)，\n"
+                             "可实时压制近距杂波与平缓背景。")
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
-        if not supported:
-            self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
 
         lay = QVBoxLayout(self)
         lay.addLayout(form)
