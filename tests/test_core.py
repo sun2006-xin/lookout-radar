@@ -3265,6 +3265,134 @@ def test_ti_tlv1020_and_bidirectional_control() -> None:
     ok("TI TLV 1020/2/1011/1012/4x28B 1010 + _pending + mcu_servo/car + 驱动双向控制")
 
 
+def test_servo_backlash_and_mobile_car_stabilization() -> None:
+    """Task 5: 舵机往返角回差标定、Body/World 切换稳态与多普勒自速补偿。"""
+    from math import cos, radians, sin
+    from radarscope.core.calibration import (
+        CarrierPose,
+        SweepCalib,
+        apply_sweep_and_pose,
+        compensate_ego_doppler,
+    )
+
+    # 1. 舵机往返角回差消双影 + 安装偏置 + 字段保留
+    sc = SweepCalib(
+        forward_offset_deg=3.0,
+        reverse_offset_deg=-3.0,
+        mount_dx_m=0.5,
+        mount_dy_m=1.0,
+        mount_yaw_deg=90.0,
+    )
+    # 雷达本地真实方向 0°（距离 5m），正扫滞后 -3°，反扫滞后 +3°
+    t_fwd = Target(
+        x=5.0 * sin(radians(-3.0)), y=5.0 * cos(radians(-3.0)),
+        vx=0.0, vy=1.0, tid=42, snr=0.88, z=1.2, el_deg=4.5,
+        rcs=2.5, cls="car", threat=2, cov_x=0.11, cov_y=0.22, cov_xy=0.03,
+    )
+    t_rev = Target(
+        x=5.0 * sin(radians(3.0)), y=5.0 * cos(radians(3.0)),
+        vx=0.0, vy=1.0, tid=42, snr=0.88, z=1.2, el_deg=4.5,
+        rcs=2.5, cls="car", threat=2, cov_x=0.11, cov_y=0.22, cov_xy=0.03,
+    )
+    b_fwd = apply_sweep_and_pose(t_fwd, sweep_dir=1, calib=sc, world_frame=False)
+    b_rev = apply_sweep_and_pose(t_rev, sweep_dir=-1, calib=sc, world_frame=False)
+    # 正反扫校正后本地角均应回到 0°（相对雷达），再按 mount_yaw=90° 顺时针转到车体 +x 方向 5m + (0.5, 1.0) = (5.5, 1.0)
+    assert abs(b_fwd.x - 5.5) < 1e-6 and abs(b_fwd.y - 1.0) < 1e-6, f"正扫位置错误 {(b_fwd.x, b_fwd.y)}"
+    assert abs(b_rev.x - 5.5) < 1e-6 and abs(b_rev.y - 1.0) < 1e-6, f"反扫位置错误 {(b_rev.x, b_rev.y)}"
+    assert abs(b_fwd.x - b_rev.x) < 1e-6 and abs(b_fwd.y - b_rev.y) < 1e-6, "正反扫回差未叠合"
+    # 全部扩展字段必须完整保留
+    assert b_fwd.tid == 42 and abs(b_fwd.snr - 0.88) < 1e-9
+    assert abs(b_fwd.z - 1.2) < 1e-9 and abs(b_fwd.el_deg - 4.5) < 1e-9
+    assert abs(b_fwd.rcs - 2.5) < 1e-9 and b_fwd.cls == "car" and b_fwd.threat == 2
+    assert abs(b_fwd.cov_x - 0.11) < 1e-9 and abs(b_fwd.cov_y - 0.22) < 1e-9 and abs(b_fwd.cov_xy - 0.03) < 1e-9
+
+    # 2. 小车移动多普勒自速补偿（静止墙体速度归零）+ Body/World 稳态
+    pose = CarrierPose(x=10.0, y=5.0, yaw_deg=90.0, vx=0.0, vy=2.0)
+    wall_body = Target(x=0.0, y=4.0, vx=0.0, vy=-2.0, tid=7, snr=0.9, z=0.5, cls="wall")
+    wvx, wvy = compensate_ego_doppler(wall_body, pose)
+    assert abs(wvx) < 1e-6 and abs(wvy) < 1e-6, f"静止墙体自速补偿后应归零，实际 {(wvx, wvy)}"
+
+    # 纯径向斜向静止目标（方位 30°，雷达朝向与车头一致）：相对径向速度为 -2*cos(30°)，
+    # 完整矢量在车体系为 (0, -2.0)，补偿后同样必须归零
+    wall_angled = Target(x=4.0 * sin(radians(30.0)), y=4.0 * cos(radians(30.0)), vx=0.0, vy=-2.0)
+    avx, avy = compensate_ego_doppler(wall_angled, pose)
+    assert abs(avx) < 1e-6 and abs(avy) < 1e-6, f"斜向静止目标自速补偿应归零，实际 {(avx, avy)}"
+
+    # Body Frame vs World Frame 切换
+    body_only = apply_sweep_and_pose(wall_body, sweep_dir=0, calib=None, pose=pose, world_frame=False)
+    assert abs(body_only.x - 0.0) < 1e-6 and abs(body_only.y - 4.0) < 1e-6
+    assert abs(body_only.vy + 2.0) < 1e-6
+
+    world_t1 = apply_sweep_and_pose(wall_body, sweep_dir=0, calib=None, pose=pose, world_frame=True)
+    assert abs(world_t1.x - 14.0) < 1e-6 and abs(world_t1.y - 5.0) < 1e-6, f"World 坐标错误 {(world_t1.x, world_t1.y)}"
+    assert abs(world_t1.vx) < 1e-6 and abs(world_t1.vy) < 1e-6
+    assert world_t1.tid == 7 and world_t1.cls == "wall"
+
+    # 小车沿 yaw=90° 前进 2m 到 (12, 5)，墙在车体系近了 2m，World Frame 仍稳在 (14, 5)
+    pose2 = CarrierPose(x=12.0, y=5.0, yaw_deg=90.0, vx=0.0, vy=2.0)
+    wall_body2 = Target(x=0.0, y=2.0, vx=0.0, vy=-2.0, tid=7)
+    world_t2 = apply_sweep_and_pose(wall_body2, sweep_dir=0, calib=None, pose=pose2, world_frame=True)
+    assert abs(world_t2.x - 14.0) < 1e-6 and abs(world_t2.y - 5.0) < 1e-6
+
+    # 3. pipeline.normalize 扩展：az_axis 旋转、meta["carrier_pose"] 自动提取、防重入幂等
+    caps = Capabilities(has_scan=True, has_azimuth=True, az_fov=120.0, range_min=0.2, range_max=10.0)
+    sc_pipe = SweepCalib(forward_offset_deg=3.0, reverse_offset_deg=-3.0, mount_dx_m=0.0, mount_dy_m=0.0, mount_yaw_deg=10.0)
+    orig_az = np.linspace(radians(-60.0), radians(60.0), 121, dtype=np.float32)
+    r_axis = np.linspace(0.2, 10.0, 50, dtype=np.float32)
+    scan = np.zeros((121, 50), dtype=np.float32)
+    # 车体静止墙速度 (0, -2.0) 在相对车头顺时针偏转 13° 的雷达本地系下为 (+2*sin(13°), -2*cos(13°))
+    ang13 = radians(13.0)
+    frame = RadarFrame(
+        timestamp=1.0,
+        scan=scan,
+        az_axis=orig_az.copy(),
+        r_axis=r_axis,
+        targets=[Target(x=0.0, y=4.0, vx=2.0 * sin(ang13), vy=-2.0 * cos(ang13), tid=9)],
+        meta={"sweep_dir": 1},
+    )
+    out1 = pipeline.normalize(frame, caps, calib=sc_pipe, pose=pose, world_frame=True)
+    expected_shift = radians(3.0 + 10.0 + 90.0)
+    assert np.allclose(out1.az_axis - orig_az, expected_shift, atol=1e-5), "normalize 未正确叠加 az_axis 偏转"
+    assert abs(out1.targets[0].vx) < 1e-6 and abs(out1.targets[0].vy) < 1e-6, "normalize 未补偿多普勒自速"
+
+    # 二次调用 normalize 必须幂等，绝不重复叠加偏置
+    snap_az = out1.az_axis.copy()
+    snap_x, snap_y = out1.targets[0].x, out1.targets[0].y
+    out2 = pipeline.normalize(out1, caps, calib=sc_pipe, pose=pose, world_frame=True)
+    assert np.allclose(out2.az_axis, snap_az, atol=1e-6), "二次 normalize 重复叠加了 az_axis 偏置"
+    assert abs(out2.targets[0].x - snap_x) < 1e-6 and abs(out2.targets[0].y - snap_y) < 1e-6, "二次 normalize 重复叠加了目标变换"
+
+    # 从 frame.meta["carrier_pose"] 自动提取 CarrierPose（兼容 mcu_car 的 ts_ms 字典格式）
+    ang_rev = radians(-3.0)
+    meta_frame = RadarFrame(
+        timestamp=2.0,
+        targets=[Target(x=0.0, y=4.0, vx=2.0 * sin(ang_rev), vy=-2.0 * cos(ang_rev), tid=11)],
+        meta={
+            "sweep_dir": -1,
+            "carrier_pose": {"ts_ms": 2000, "x": 10.0, "y": 5.0, "yaw_deg": 90.0, "vx": 0.0, "vy": 2.0},
+        },
+    )
+    out_meta = pipeline.normalize(meta_frame, caps, calib=SweepCalib(reverse_offset_deg=-3.0), world_frame=True)
+    assert out_meta.has_scan and out_meta.az_axis is not None
+    assert abs(out_meta.targets[0].vx) < 1e-6 and abs(out_meta.targets[0].vy) < 1e-6
+    assert abs(float(out_meta.az_axis[out_meta.az_axis.size // 2]) - radians(87.0)) < 1e-4
+
+    # 4. 仅矩阵无目标帧 (CFAR 检出 -> 标定/位姿变换) 同样生效且幂等
+    raw_scan_only = pipeline.synthesize_scan(caps, [Target(x=0.0, y=4.0)])
+    raw_scan_only.targets = []
+    raw_scan_only.meta = {"sweep_dir": 1}
+    orig_scan_az = raw_scan_only.az_axis.copy()
+    out_cfar = pipeline.normalize(raw_scan_only, caps, calib=sc_pipe, pose=pose, world_frame=True)
+    assert len(out_cfar.targets) == 1
+    assert np.allclose(out_cfar.az_axis - orig_scan_az, expected_shift, atol=1e-5)
+    assert abs(out_cfar.targets[0].x - 13.8975) < 0.3 and abs(out_cfar.targets[0].y - 4.1002) < 0.3
+    snap_cfar_az = out_cfar.az_axis.copy()
+    out_cfar2 = pipeline.normalize(out_cfar, caps, calib=sc_pipe, pose=pose, world_frame=True)
+    assert np.allclose(out_cfar2.az_axis, snap_cfar_az, atol=1e-6)
+
+    ok("舵机往返角回差标定 + Body/World 稳态 + 多普勒自速补偿 + pipeline 幂等")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -3290,7 +3418,8 @@ def main() -> int:
                test_phase0_foundation_hardening, test_g1_protocols_and_g2_eval,
                test_h1_h2_i1_runtime_and_geodesy, test_wire_encoders_icd,
                test_hardware_sim_tcp_roundtrip, test_complex_icd_resync_fixtures,
-               test_ti_tlv1020_and_bidirectional_control):
+               test_ti_tlv1020_and_bidirectional_control,
+               test_servo_backlash_and_mobile_car_stabilization):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

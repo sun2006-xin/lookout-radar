@@ -25,13 +25,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import atan2, cos, degrees, hypot, radians, sin
 
 import numpy as np
 
-from .fusion import SensorSpec, global_to_local
+from .fusion import SensorSpec, global_to_local, local_to_global, local_vec_to_global
 from .geometry import locate, ray_of      # 交会计算放在 geometry，fusion 也要用
+from .model import Target
 
 
 def norm_deg(d: float) -> float:
@@ -151,3 +152,86 @@ def angle_error_at(range_m: float, bearing_err_deg: float) -> float:
       1° 的朝向误差，在 8 m 处就是 14 cm 的横向偏差。
     """
     return range_m * abs(sin(radians(bearing_err_deg)))
+
+
+# --------------------------------------------------------------------------- #
+# 舵机往返角回差标定 + 移动载体坐标系稳态与多普勒自速补偿
+# --------------------------------------------------------------------------- #
+@dataclass(slots=True)
+class SweepCalib:
+    """舵机往返扫描角回差与雷达安装偏置标定参数（顺时针为正）。"""
+
+    forward_offset_deg: float = 0.0
+    reverse_offset_deg: float = 0.0
+    mount_dx_m: float = 0.0
+    mount_dy_m: float = 0.0
+    mount_yaw_deg: float = 0.0
+
+    def sweep_angle_deg(self, sweep_dir: int = 0) -> float:
+        """返回给定扫描方向的总本地偏转角（回差补偿 + 安装偏角，度）。"""
+        delta = (
+            self.forward_offset_deg
+            if sweep_dir > 0
+            else (self.reverse_offset_deg if sweep_dir < 0 else 0.0)
+        )
+        return delta + self.mount_yaw_deg
+
+
+@dataclass(slots=True)
+class CarrierPose:
+    """移动载具位姿与车体系自身速度（vx 右向、vy 前向，yaw_deg 顺时针为正）。"""
+
+    ts: float = 0.0
+    x: float = 0.0
+    y: float = 0.0
+    yaw_deg: float = 0.0
+    vx: float = 0.0
+    vy: float = 0.0
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "CarrierPose":
+        """从协议字典（兼容 ts 秒或 mcu_car 的 ts_ms 毫秒）构造 CarrierPose。"""
+        ts = float(d["ts"]) if "ts" in d else float(d.get("ts_ms", 0.0)) * 1e-3
+        return cls(
+            ts=ts,
+            x=float(d.get("x", 0.0)),
+            y=float(d.get("y", 0.0)),
+            yaw_deg=float(d.get("yaw_deg", 0.0)),
+            vx=float(d.get("vx", 0.0)),
+            vy=float(d.get("vy", 0.0)),
+        )
+
+
+def compensate_ego_doppler(t: Target, pose: CarrierPose) -> tuple[float, float]:
+    """消除车体自速引起的多普勒相对速度偏置，并旋转至世界坐标系。"""
+    pose_spec = SensorSpec(name="", bearing_deg=pose.yaw_deg)
+    return local_vec_to_global(t.vx + pose.vx, t.vy + pose.vy, pose_spec)
+
+
+def apply_sweep_and_pose(
+    t: Target,
+    sweep_dir: int = 0,
+    calib: SweepCalib | None = None,
+    pose: CarrierPose | None = None,
+    world_frame: bool = False,
+) -> Target:
+    """应用舵机回差与安装偏置至车体系；若 world_frame=True 则进一步映射至世界系并补偿自速。"""
+    if calib is not None:
+        mount_spec = SensorSpec(
+            name="",
+            x=calib.mount_dx_m,
+            y=calib.mount_dy_m,
+            bearing_deg=calib.sweep_angle_deg(sweep_dir),
+        )
+        bx, by = local_to_global(t.x, t.y, mount_spec)
+        bvx, bvy = local_vec_to_global(t.vx, t.vy, mount_spec)
+    else:
+        bx, by, bvx, bvy = t.x, t.y, t.vx, t.vy
+
+    if world_frame and pose is not None:
+        pose_spec = SensorSpec(name="", x=pose.x, y=pose.y, bearing_deg=pose.yaw_deg)
+        wx, wy = local_to_global(bx, by, pose_spec)
+        wvx, wvy = compensate_ego_doppler(replace(t, x=bx, y=by, vx=bvx, vy=bvy), pose)
+        return replace(t, x=wx, y=wy, vx=wvx, vy=wvy)
+
+    return replace(t, x=bx, y=by, vx=bvx, vy=bvy)

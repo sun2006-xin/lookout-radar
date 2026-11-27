@@ -9,10 +9,14 @@
 from __future__ import annotations
 
 from math import degrees, radians
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .model import Capabilities, RadarFrame, Target
+
+if TYPE_CHECKING:
+    from .calibration import CarrierPose, SweepCalib
 
 
 # --------------------------------------------------------------------------- #
@@ -263,11 +267,85 @@ def synthesize_scan(
 # --------------------------------------------------------------------------- #
 # 入口：一次调用补全所有缺失
 # --------------------------------------------------------------------------- #
+def _apply_calib_and_pose(
+    frame: RadarFrame,
+    calib: SweepCalib | None,
+    pose: CarrierPose | None,
+    world_frame: bool,
+) -> RadarFrame:
+    """对帧内目标与 az_axis 施加舵机回差、安装偏置及载体世界系稳态变换（幂等）。"""
+    if frame.meta is None:
+        frame.meta = {}
+
+    eff_pose = pose
+    if eff_pose is None and world_frame:
+        raw_pose = frame.meta.get("carrier_pose")
+        if raw_pose is not None:
+            from .calibration import CarrierPose
+            if isinstance(raw_pose, CarrierPose):
+                eff_pose = raw_pose
+            elif isinstance(raw_pose, dict):
+                eff_pose = CarrierPose.from_dict(raw_pose)
+
+    want_calib = calib is not None
+    want_world = bool(world_frame and eff_pose is not None)
+    if not want_calib and not want_world:
+        return frame
+
+    state = frame.meta.get("_calib_pose_applied")
+    if state is True:
+        return frame
+    applied = dict(state) if isinstance(state, dict) else {}
+
+    do_calib = want_calib and not applied.get("calib", False)
+    do_world = want_world and not applied.get("world", False)
+    if not do_calib and not do_world:
+        return frame
+
+    from .calibration import apply_sweep_and_pose
+
+    sweep_dir = int(frame.meta.get("sweep_dir", 0))
+    use_calib = calib if do_calib else None
+    use_pose = eff_pose if do_world else None
+
+    if frame.targets:
+        frame.targets = [
+            apply_sweep_and_pose(
+                t,
+                sweep_dir=sweep_dir,
+                calib=use_calib,
+                pose=use_pose,
+                world_frame=do_world,
+            )
+            for t in frame.targets
+        ]
+
+    shift_deg = 0.0
+    if use_calib is not None:
+        shift_deg += use_calib.sweep_angle_deg(sweep_dir)
+    if do_world and use_pose is not None:
+        shift_deg += use_pose.yaw_deg
+
+    if shift_deg != 0.0 and frame.az_axis is not None:
+        dt = frame.az_axis.dtype if np.issubdtype(frame.az_axis.dtype, np.floating) else np.float32
+        frame.az_axis = (frame.az_axis + radians(shift_deg)).astype(dt, copy=False)
+
+    if do_calib:
+        applied["calib"] = True
+    if do_world:
+        applied["world"] = True
+    frame.meta["_calib_pose_applied"] = applied
+    return frame
+
+
 def normalize(
     frame: RadarFrame,
     caps: Capabilities,
     threshold: float = 0.30,
     cfar_mode: str = "ca",
+    calib: SweepCalib | None = None,
+    pose: CarrierPose | None = None,
+    world_frame: bool = False,
 ) -> RadarFrame:
     """把驱动交上来的帧整理成"两种原料都齐"的状态。"""
     if frame.has_scan:
@@ -292,17 +370,21 @@ def normalize(
                 az_indices=fresh if isinstance(fresh, tuple) else None,
                 cfar_mode=cfar_mode,
             )
-        return frame
+        return _apply_calib_and_pose(frame, calib, pose, world_frame)
 
     if frame.has_targets:
         synth = synthesize_scan(caps, frame.targets)
         synth.timestamp = frame.timestamp
         synth.source = frame.source
-        synth.meta = frame.meta
-        return synth
+        synth.meta = dict(frame.meta) if frame.meta is not None else {}
+        return _apply_calib_and_pose(synth, calib, pose, world_frame)
 
     # 什么都没有：给一张空图，界面不至于崩
-    return synthesize_scan(caps, [])
+    empty = synthesize_scan(caps, [])
+    empty.timestamp = frame.timestamp
+    empty.source = frame.source
+    empty.meta = dict(frame.meta) if frame.meta is not None else {}
+    return _apply_calib_and_pose(empty, calib, pose, world_frame)
 
 
 def range_profile(frame: RadarFrame) -> np.ndarray:
