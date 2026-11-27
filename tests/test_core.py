@@ -3610,6 +3610,152 @@ def test_link_console_widget() -> None:
     ok("LinkConsoleWidget + 签名库扩展 + MainWindow 链路控制台集成")
 
 
+def test_bscope_and_engineering_ascope() -> None:
+    """Task 7: 工程级 B-Scope 视图与 dB/CFAR 包络 A-Scope 及主窗口联动。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from pathlib import Path
+    from PyQt5.QtCore import QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+    from radarscope.core.model import Capabilities, RadarFrame, Target
+    from radarscope.ui.ascope import AScopeWidget
+    from radarscope.ui.bscope import BScopeWidget
+    from radarscope.ui.mainwindow import MainWindow
+
+    # 架构约束：ui/bscope.py 不得引入 serial / struct
+    root = Path(__file__).resolve().parents[1]
+    bscope_src = (root / "radarscope" / "ui" / "bscope.py").read_text(encoding="utf-8")
+    assert "import serial" not in bscope_src and "import struct" not in bscope_src
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1. BScopeWidget：有矩阵（含 360° 全向）与无矩阵 (scan=None) 渲染及悬停游标
+    bs = BScopeWidget()
+    bs.resize(420, 260)
+    bs.set_palette("ice")
+    caps_omni = Capabilities(
+        name="OmniSim", form="omni", has_scan=True, has_azimuth=True,
+        has_targets=True, az_fov=360.0, range_min=0.5, range_max=50.0,
+    )
+    bs.set_capabilities(caps_omni)
+    pm_empty = bs.grab().toImage()
+
+    az_360 = np.radians(np.linspace(0.0, 355.0, 72, dtype=np.float32))
+    r_ax = np.linspace(0.5, 50.0, 64, dtype=np.float32)
+    scan = np.full((72, 64), 0.04, dtype=np.float32)
+    scan[10, 32] = 0.95
+    t_omni = Target(x=18.0, y=18.0, tid=5, snr=0.92)
+    bs.push_frame(
+        RadarFrame(timestamp=1.0, scan=scan, az_axis=az_360, r_axis=r_ax, targets=[t_omni]),
+        [t_omni],
+    )
+    pm_scan = bs.grab().toImage()
+    assert pm_scan != pm_empty, "BScopeWidget 有矩阵渲染应产生明显视觉输出"
+
+    # 悬停游标读数
+    ev_move_b = QMouseEvent(
+        QMouseEvent.MouseMove, QPointF(210.0, 130.0), Qt.NoButton, Qt.NoButton, Qt.NoModifier
+    )
+    QApplication.sendEvent(bs, ev_move_b)
+    _app.processEvents()
+    bs.grab()
+
+    # 重置并测试无矩阵仅航迹 (scan=None)
+    bs.reset()
+    pm_after_reset = bs.grab().toImage()
+    assert pm_after_reset == pm_empty, "reset() 后 BScopeWidget 应清空回初始底图"
+
+    caps_sec = Capabilities(
+        name="TrackOnly", form="sector", has_scan=False, has_targets=True,
+        az_fov=120.0, range_min=0.2, range_max=20.0,
+    )
+    bs.set_capabilities(caps_sec)
+    t_only = Target(x=3.0, y=10.0, tid=12, snr=0.88)
+    bs.push_frame(
+        RadarFrame(timestamp=2.0, scan=None, r_axis=np.linspace(0.2, 20.0, 32, dtype=np.float32),
+                   targets=[t_only]),
+    )
+    pm_tracks_only = bs.grab().toImage()
+    assert pm_tracks_only != pm_empty, "BScopeWidget scan=None 时亦应绘制航迹点与 T{tid} 标签"
+
+    # 2. AScopeWidget：向后兼容单参 push_frame、dBFS 对数刻度、显式与 meta CFAR 包络、悬停读数
+    asc = AScopeWidget()
+    asc.resize(420, 200)
+    asc.set_capabilities(Capabilities(range_min=0.5, range_max=30.0))
+    r_asc = np.linspace(0.5, 30.0, 64, dtype=np.float32)
+    sc_asc = np.full((8, 64), 0.02, dtype=np.float32)
+    sc_asc[:, 28] = 0.85
+    sc_asc[:, 45] = 0.12
+    env = np.full(64, 0.22, dtype=np.float32)
+    env[25:32] = 0.35
+
+    # 单参向后兼容（默认线性）
+    asc.push_frame(RadarFrame(timestamp=1.0, scan=sc_asc, r_axis=r_asc))
+    pm_lin = asc.grab().toImage()
+
+    # 切换 dBFS 对数刻度
+    asc.set_db_scale(True)
+    pm_db = asc.grab().toImage()
+    assert pm_db != pm_lin, "set_db_scale(True) 切换 dBFS 对数刻度后画面应有变化"
+
+    # 显式传入 cfar_envelope
+    asc.set_db_scale(False)
+    asc.push_frame(RadarFrame(timestamp=2.0, scan=sc_asc, r_axis=r_asc), cfar_envelope=env)
+    pm_cfar_explicit = asc.grab().toImage()
+    assert pm_cfar_explicit != pm_lin, "显式传入 cfar_envelope 后应叠加绘制包络线"
+
+    # 通过 frame.meta['cfar_envelope'] 自动读取
+    asc.reset()
+    asc.push_frame(RadarFrame(timestamp=3.0, scan=sc_asc, r_axis=r_asc, meta={"cfar_envelope": env}))
+    pm_cfar_meta = asc.grab().toImage()
+    assert pm_cfar_meta == pm_cfar_explicit, "meta['cfar_envelope'] 应与显式传参渲染一致"
+
+    # 悬停游标读数
+    ev_move_a = QMouseEvent(
+        QMouseEvent.MouseMove, QPointF(200.0, 100.0), Qt.NoButton, Qt.NoButton, Qt.NoModifier
+    )
+    QApplication.sendEvent(asc, ev_move_a)
+    _app.processEvents()
+    asc.grab()
+
+    # 3. MainWindow 联动：bscope 独立页签、色板/能力同步、_on_frame 喂入与 CFAR meta 透传
+    w = MainWindow()
+    orig_pal = w.pal_combo.currentData()
+    w.show()
+    try:
+        assert hasattr(w, "bscope") and isinstance(w.bscope, BScopeWidget)
+        assert w.tabs.indexOf(w.bscope) >= 0, "bscope 应作为独立页签挂入右侧 QTabWidget"
+
+        w._select_palette("green")
+        _app.processEvents()
+        assert w.bscope._palette_name == "green"
+
+        w._apply_caps(caps_sec)
+        _app.processEvents()
+
+        fr_mw = RadarFrame(
+            timestamp=time.monotonic(),
+            scan=sc_asc,
+            az_axis=np.radians(np.linspace(-60.0, 60.0, 8, dtype=np.float32)),
+            r_axis=np.linspace(0.2, 20.0, 64, dtype=np.float32),
+            targets=[Target(x=2.0, y=8.0, snr=0.9)],
+            meta={"cfar_envelope": env, "_normalized": True},
+        )
+        w._on_frame(fr_mw)
+        _app.processEvents()
+        assert w.ascope._cfar_env is not None and w.ascope._cfar_env.size == 64
+        w.tabs.setCurrentWidget(w.bscope)
+        _app.processEvents()
+        w.bscope.grab()
+    finally:
+        if orig_pal:
+            w._select_palette(orig_pal)
+        w.close()
+
+    ok("Task 7: 工程级 B-Scope 视图与 dB/CFAR 包络 A-Scope 及主窗口联动")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -3637,7 +3783,8 @@ def main() -> int:
                test_hardware_sim_tcp_roundtrip, test_complex_icd_resync_fixtures,
                test_ti_tlv1020_and_bidirectional_control,
                test_servo_backlash_and_mobile_car_stabilization,
-               test_link_console_widget):
+               test_link_console_widget,
+               test_bscope_and_engineering_ascope):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

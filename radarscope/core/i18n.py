@@ -40,6 +40,7 @@ _EN: dict[str, str] = {
     "传感器": "Sensors",
     "事件": "Events",
     "历史": "History",
+    "B 显": "B-Scope",
     "近距监视（2 m 量程）": "Close Range (2 m)",
     "雷达波形与航迹台": "Scope & Tracks",
     "电子战与场景控制台": "EW & Scenario Studio",

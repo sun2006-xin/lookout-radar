@@ -36,6 +36,7 @@ from ..core.storage import FrameArchive, Store
 from ..core.tracker import Tracker
 from .. import paths
 from .ascope import AScopeWidget
+from .bscope import BScopeWidget
 from .calibrationwizard import CalibrationWizard
 from .eventlog import EventLog
 from .history import HistoryPanel
@@ -181,6 +182,7 @@ class MainWindow(ConnectionController, ExportController,
         self.ppi = PPIWidget()
         self.ppi.targetPicked.connect(self._on_target_picked)
         self.ascope = AScopeWidget()
+        self.bscope = BScopeWidget()
         self.rdscope = RDScopeWidget()
         self.rhiscope = RHIScopeWidget()
         self.rhiscope.setVisible(False)
@@ -236,6 +238,7 @@ class MainWindow(ConnectionController, ExportController,
         self.tabs.addTab(self.sensors_panel, "传感器")
         self.tabs.addTab(self.log, "事件")
         self.tabs.addTab(self.history, "历史")
+        self.tabs.addTab(self.bscope, "B 显")
 
         self._right_splitter = QSplitter(Qt.Vertical)
         self._right_splitter.setChildrenCollapsible(False)
@@ -1105,6 +1108,7 @@ class MainWindow(ConnectionController, ExportController,
         self.caps.range_max = float(v)
         self._sync_tracker_scale(self.caps.range_max)
         self.ppi.set_capabilities(self.caps)
+        self.bscope.set_range(self.caps.range_max)
         self.waterfall.set_range(self.caps.range_max)
         self.rhiscope.set_range(self.caps.range_max)
         if self.dock_near.isVisible():
@@ -1155,7 +1159,7 @@ class MainWindow(ConnectionController, ExportController,
             (self.dock_near, "近距监视（2 m 量程）"),
         ):
             dock.setWindowTitle(tr(key))
-        for idx, key in enumerate(("航迹", "传感器", "事件", "历史")):
+        for idx, key in enumerate(("航迹", "传感器", "事件", "历史", "B 显")):
             self.tabs.setTabText(idx, tr(key))
         self.table.retranslate()
         self.ew_widget.retranslate()
@@ -1183,6 +1187,7 @@ class MainWindow(ConnectionController, ExportController,
         self.ppi.set_palette(key)
         self.ppi2.set_palette(key)
         self.ascope.set_palette(key)
+        self.bscope.set_palette(key)
         self.waterfall.set_palette(key)
         self.rdscope.set_palette(key)
         self.rhiscope.set_palette(key)
@@ -1237,6 +1242,7 @@ class MainWindow(ConnectionController, ExportController,
         self.ppi.set_capabilities(self.caps)
         self.ascope.set_capabilities(self.caps)
         self.ascope.set_threshold(self._thresh)
+        self.bscope.set_capabilities(self.caps)
         self.waterfall.set_range(self.caps.range_max)
         self.waterfall.reset()
         self.rdscope.reset()
@@ -1439,7 +1445,9 @@ class MainWindow(ConnectionController, ExportController,
         # 近距小量程窗
         if self.dock_near.isVisible():
             self.ppi2.push_frame(f, all_tracks)
-        self.ascope.push_frame(f)
+        cfar_env = f.meta.get("cfar_envelope") if isinstance(f.meta, dict) else None
+        self.ascope.push_frame(f, cfar_envelope=cfar_env)
+        self.bscope.push_frame(f, all_tracks)
         self.waterfall.push_frame(f, all_tracks)
         if self.caps.has_range_doppler:
             self.rdscope.push_frame(f)
