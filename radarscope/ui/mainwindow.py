@@ -1742,6 +1742,8 @@ class MainWindow(ConnectionController, ExportController,
         self._want_connect = False
         self._reconnect_seq = getattr(self, "_reconnect_seq", 0) + 1
         self._teardown_reader()
+        if hasattr(self, "stop_hardware_sim"):
+            self.stop_hardware_sim()
         self.nmea_nav.stop()
         self.ais.stop()
         self.forwarder.stop()

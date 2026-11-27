@@ -42,6 +42,34 @@ from radarscope.core.wire_encoders import (
 LOG = logging.getLogger("hardware_sim")
 
 _SUPPORTED_TRANSPORTS = ("tcp", "udp", "serial")
+_MAX_RX_BUF = 65536
+
+
+def _send_all_nonblocking(sock: socket.socket, data: bytes, timeout_s: float = 0.2) -> bool:
+    """在非阻塞 TCP socket 上以偏移推进 + 有界可写等待发送完整数据。"""
+    view = memoryview(data)
+    sent = 0
+    total = len(data)
+    deadline = time.monotonic() + timeout_s
+    while sent < total:
+        try:
+            n = sock.send(view[sent:])
+            if n == 0:
+                return False
+            sent += n
+        except BlockingIOError:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False
+            try:
+                _, writable, _ = select.select([], [sock], [], min(0.02, rem))
+            except (OSError, ValueError):
+                return False
+            if not writable:
+                continue
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return False
+    return True
 
 
 @dataclass
@@ -150,6 +178,7 @@ class HardwareSimServer:
         self.replay_file = Path(replay_file) if replay_file is not None else None
 
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._rng = random.Random(2026)
@@ -208,7 +237,10 @@ class HardwareSimServer:
         if self.replay_file is not None:
             if not self.replay_file.exists():
                 raise FileNotFoundError(f"Replay file not found: {self.replay_file}")
-            self._replay_data = self.replay_file.read_bytes()
+            data = self.replay_file.read_bytes()
+            if not data:
+                raise ValueError(f"Replay file is empty (0 bytes): {self.replay_file}")
+            self._replay_data = data
             self._replay_off = 0
 
         self._stop_ev.clear()
@@ -283,14 +315,16 @@ class HardwareSimServer:
             sock.bind((self.host, self.port))
             sock.listen(8)
             sock.setblocking(False)
-            self._srv_sock = sock
+            with self._io_lock:
+                self._srv_sock = sock
             self.bound_port = int(sock.getsockname()[1])
         elif self.transport == "udp":
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((self.host, self.port))
             sock.setblocking(False)
-            self._udp_sock = sock
+            with self._io_lock:
+                self._udp_sock = sock
             self.bound_port = int(sock.getsockname()[1])
         else:
             try:
@@ -298,37 +332,66 @@ class HardwareSimServer:
             except ImportError as exc:
                 raise RuntimeError("Serial transport requires pyserial to be installed") from exc
             baud = self.port if self.port > 300 else 256000
-            self._serial_dev = serial.serial_for_url(self.host, baudrate=baud, timeout=0)
+            dev = serial.serial_for_url(self.host, baudrate=baud, timeout=0, write_timeout=0.2)
+            with self._io_lock:
+                self._serial_dev = dev
             self.bound_port = 0
 
     def _close_transport(self) -> None:
-        for sock in list(self._tcp_clients):
-            self._drop_tcp_client(sock)
-        self._tcp_clients.clear()
-        self._udp_peers.clear()
+        with self._io_lock:
+            clients = list(self._tcp_clients.keys())
+            self._tcp_clients.clear()
+            self._udp_peers.clear()
+            srv_sock = self._srv_sock
+            self._srv_sock = None
+            udp_sock = self._udp_sock
+            self._udp_sock = None
+            serial_dev = self._serial_dev
+            self._serial_dev = None
+            self._serial_rx_buf.clear()
 
-        for attr in ("_srv_sock", "_udp_sock"):
-            sock = getattr(self, attr, None)
+        for sock in clients:
+            try:
+                sock.close()
+            except OSError as exc:
+                LOG.debug("Client socket close ignored: %s", exc)
+
+        for sock in (srv_sock, udp_sock):
             if sock is not None:
                 try:
                     sock.close()
                 except OSError as exc:
                     LOG.debug("Socket close ignored: %s", exc)
-                setattr(self, attr, None)
 
-        if self._serial_dev is not None:
+        if serial_dev is not None:
             try:
-                self._serial_dev.close()
+                serial_dev.close()
             except OSError as exc:
                 LOG.debug("Serial close ignored: %s", exc)
-            self._serial_dev = None
 
     def _drop_tcp_client(self, sock: socket.socket) -> None:
-        self._tcp_clients.pop(sock, None)
+        with self._io_lock:
+            popped = self._tcp_clients.pop(sock, None)
+        if popped is None:
+            return
         try:
             sock.close()
         except OSError as exc:
             LOG.debug("Client socket close ignored: %s", exc)
+
+    def _prune_bad_tcp_clients(self) -> None:
+        bad: list[socket.socket] = []
+        with self._io_lock:
+            for sock in list(self._tcp_clients.keys()):
+                try:
+                    if sock.fileno() < 0:
+                        bad.append(sock)
+                        continue
+                    select.select([sock], [], [], 0.0)
+                except (OSError, ValueError):
+                    bad.append(sock)
+        for sock in bad:
+            self._drop_tcp_client(sock)
 
     # ------------------------------------------------------------------ #
     # 主循环与 IO 调度
@@ -360,77 +423,114 @@ class HardwareSimServer:
             self._poll_serial(timeout_s)
 
     def _poll_tcp(self, timeout_s: float) -> None:
-        if self._srv_sock is None:
-            return
-        rlist: list[socket.socket] = [self._srv_sock, *self._tcp_clients.keys()]
+        with self._io_lock:
+            srv_sock = self._srv_sock
+            if srv_sock is None:
+                return
+            rlist: list[socket.socket] = [srv_sock, *self._tcp_clients.keys()]
         try:
             readable, _, _ = select.select(rlist, [], [], timeout_s)
         except (OSError, ValueError):
+            if not self._stop_ev.is_set():
+                self._prune_bad_tcp_clients()
+                time.sleep(0.01)
             return
 
         for sock in readable:
-            if sock is self._srv_sock:
+            if sock is srv_sock:
                 try:
-                    conn, _addr = self._srv_sock.accept()
+                    conn, _addr = srv_sock.accept()
                 except OSError:
                     continue
                 conn.setblocking(False)
-                self._tcp_clients[conn] = bytearray()
+                with self._io_lock:
+                    if self._srv_sock is srv_sock and not self._stop_ev.is_set():
+                        self._tcp_clients[conn] = bytearray()
+                        conn = None
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError as exc:
+                        LOG.debug("Rejected client close ignored: %s", exc)
                 continue
 
             try:
                 chunk = sock.recv(4096)
+            except BlockingIOError:
+                continue
             except OSError:
                 self._drop_tcp_client(sock)
                 continue
             if not chunk:
                 self._drop_tcp_client(sock)
                 continue
-            buf = self._tcp_clients.get(sock)
-            if buf is None:
-                continue
-            buf.extend(chunk)
-            for raw_cmd in _extract_commands(buf, flush_incomplete_text=False):
+            with self._io_lock:
+                buf = self._tcp_clients.get(sock)
+                if buf is None:
+                    continue
+                buf.extend(chunk)
+                cmds = _extract_commands(buf, flush_incomplete_text=False)
+                if len(buf) > _MAX_RX_BUF:
+                    LOG.warning("TCP RX buffer exceeded %d bytes; trimming oldest data", _MAX_RX_BUF)
+                    del buf[: len(buf) - _MAX_RX_BUF]
+            for raw_cmd in cmds:
                 self._handle_command(raw_cmd)
 
     def _poll_udp(self, timeout_s: float) -> None:
-        if self._udp_sock is None:
+        with self._io_lock:
+            udp_sock = self._udp_sock
+        if udp_sock is None:
             return
         try:
-            readable, _, _ = select.select([self._udp_sock], [], [], timeout_s)
+            readable, _, _ = select.select([udp_sock], [], [], timeout_s)
         except (OSError, ValueError):
+            if not self._stop_ev.is_set():
+                time.sleep(0.01)
             return
         if not readable:
             return
-        while True:
+        while not self._stop_ev.is_set():
             try:
-                data, peer = self._udp_sock.recvfrom(65535)
+                data, peer = udp_sock.recvfrom(65535)
             except BlockingIOError:
                 break
             except OSError:
                 break
-            self._udp_peers.add(peer)
+            with self._io_lock:
+                if self._udp_sock is not udp_sock:
+                    break
+                self._udp_peers.add(peer)
             if data:
                 for raw_cmd in _extract_commands(bytearray(data), flush_incomplete_text=True):
                     self._handle_command(raw_cmd)
 
     def _poll_serial(self, timeout_s: float) -> None:
-        if self._serial_dev is None:
+        with self._io_lock:
+            ser = self._serial_dev
+            if ser is None:
+                chunk = b""
+                has_dev = False
+            else:
+                has_dev = True
+                try:
+                    waiting = getattr(ser, "in_waiting", 0)
+                    chunk = ser.read(max(1, int(waiting))) if waiting else b""
+                except OSError as exc:
+                    LOG.warning("Serial read failed: %s", exc)
+                    chunk = b""
+            if chunk:
+                self._serial_rx_buf.extend(chunk)
+                cmds = _extract_commands(self._serial_rx_buf, flush_incomplete_text=False)
+                if len(self._serial_rx_buf) > _MAX_RX_BUF:
+                    LOG.warning("Serial RX buffer exceeded %d bytes; trimming oldest data", _MAX_RX_BUF)
+                    del self._serial_rx_buf[: len(self._serial_rx_buf) - _MAX_RX_BUF]
+            else:
+                cmds = []
+        if not has_dev or not chunk:
             time.sleep(timeout_s)
             return
-        try:
-            waiting = getattr(self._serial_dev, "in_waiting", 0)
-            chunk = self._serial_dev.read(max(1, int(waiting))) if waiting else b""
-        except OSError as exc:
-            LOG.warning("Serial read failed: %s", exc)
-            time.sleep(timeout_s)
-            return
-        if chunk:
-            self._serial_rx_buf.extend(chunk)
-            for raw_cmd in _extract_commands(self._serial_rx_buf, flush_incomplete_text=False):
-                self._handle_command(raw_cmd)
-        else:
-            time.sleep(timeout_s)
+        for raw_cmd in cmds:
+            self._handle_command(raw_cmd)
 
     def _handle_command(self, raw_cmd: bytes) -> None:
         parsed = parse_host_command(raw_cmd)
@@ -712,44 +812,55 @@ class HardwareSimServer:
         sent_any = False
 
         if self.transport == "tcp":
-            clients = list(self._tcp_clients.keys())
+            with self._io_lock:
+                clients = list(self._tcp_clients.keys())
             if not clients:
                 return False
             for sock in clients:
-                try:
-                    for part in chunks:
-                        sock.sendall(part)
-                        if len(chunks) > 1:
-                            time.sleep(0.0005)
+                ok_client = True
+                for part in chunks:
+                    if not _send_all_nonblocking(sock, part, timeout_s=0.2):
+                        ok_client = False
+                        break
+                    if len(chunks) > 1:
+                        time.sleep(0.0005)
+                if ok_client:
                     sent_any = True
-                except OSError:
+                else:
                     self._drop_tcp_client(sock)
             return sent_any
 
         if self.transport == "udp":
-            if self._udp_sock is None or not self._udp_peers:
+            with self._io_lock:
+                udp_sock = self._udp_sock
+                peers = list(self._udp_peers)
+            if udp_sock is None or not peers:
                 return False
-            for peer in list(self._udp_peers):
+            for peer in peers:
                 try:
                     for part in chunks:
-                        self._udp_sock.sendto(part, peer)
+                        udp_sock.sendto(part, peer)
                     sent_any = True
                 except OSError as exc:
-                    LOG.debug("UDP sendto %s failed: %s", peer, exc)
+                    LOG.debug("UDP sendto %s failed (evicting peer): %s", peer, exc)
+                    with self._io_lock:
+                        self._udp_peers.discard(peer)
             return sent_any
 
-        if self._serial_dev is not None:
+        with self._io_lock:
+            ser = self._serial_dev
+            if ser is None:
+                return False
             try:
                 for part in chunks:
-                    self._serial_dev.write(part)
+                    ser.write(part)
                     if len(chunks) > 1:
                         time.sleep(0.0005)
-                self._serial_dev.flush()
+                ser.flush()
                 return True
             except OSError as exc:
                 LOG.warning("Serial write failed: %s", exc)
                 return False
-        return False
 
 
 _PROTOCOL_ENCODERS: dict[str, Callable[[HardwareSimServer], bytes]] = {

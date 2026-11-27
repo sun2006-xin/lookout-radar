@@ -16,10 +16,14 @@ A1：mainwindow 一度长到 1580 行，成了"什么都知道"的上帝对象�
 
 from __future__ import annotations
 
+from collections import deque
 import logging
+import queue
 import subprocess
 import sys
+import threading
 import time
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -164,6 +168,27 @@ class ReaderThread(QThread):
                 self.failed.emit(f"设备数据超时（连续 {self._stall_timeout_s:.0f} 秒未收到有效帧）")
                 return
 
+
+
+def _reap_hw_sim_proc(proc: subprocess.Popen) -> None:
+    """终止并回收托管的外部虚拟硬件子进程（供 stop_hardware_sim 与 weakref.finalize 共用）。"""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except OSError as exc:
+        LOG.debug("终止虚拟硬件子进程异常：%s", exc)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError as exc:
+                    LOG.debug("关闭虚拟硬件子进程管道失败：%s", exc)
 
 
 class ConnectionController:
@@ -456,6 +481,7 @@ class ConnectionController:
         transport = str(opts.get("transport", "tcp"))
         host = str(opts.get("host", "127.0.0.1"))
         port_int = int(port)
+        startup_timeout = max(0.001, float(opts.get("startup_timeout", 5.0)))
 
         cmd = [
             sys.executable,
@@ -481,53 +507,99 @@ class ConnectionController:
         if opts.get("chunk_jitter"):
             cmd.append("--chunk-jitter")
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(script.parents[1]),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        popen_kw: dict = {
+            "cwd": str(script.parents[1]),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if flags:
+                popen_kw["creationflags"] = flags
+
+        proc = subprocess.Popen(cmd, **popen_kw)
         self._hw_sim_proc = proc
 
-        endpoint = f"{transport}://{host}:{port_int}"
-        if proc.stdout is not None:
-            line = proc.stdout.readline().strip()
-            if line.startswith("LISTENING "):
-                parts = line.split()
-                if len(parts) >= 2:
-                    endpoint = parts[1]
+        ready_q: queue.Queue[tuple[str, str | None]] = queue.Queue(maxsize=4)
+        tail_lines: deque[str] = deque(maxlen=20)
+
+        def _drain_output() -> None:
+            announced = False
+            stream = proc.stdout
+            if stream is None:
+                ready_q.put(("eof", None))
+                return
+            try:
+                for raw_line in stream:
+                    line = raw_line.strip()
+                    if line:
+                        tail_lines.append(line)
+                    if not announced and line.startswith("LISTENING "):
+                        announced = True
+                        ready_q.put(("listening", line))
+            except (OSError, ValueError) as exc:
+                LOG.debug("读取虚拟硬件子进程输出结束：%s", exc)
+            finally:
+                if not announced:
+                    try:
+                        ready_q.put_nowait(("eof", None))
+                    except queue.Full as exc:
+                        LOG.debug("握手队列已满：%s", exc)
+
+        drain_thr = threading.Thread(target=_drain_output, name="hw-sim-pipe-drain", daemon=True)
+        drain_thr.start()
+        self._hw_sim_drain = drain_thr
+        self._hw_sim_finalizer = weakref.finalize(self, _reap_hw_sim_proc, proc)
+
+        try:
+            kind, line = ready_q.get(timeout=startup_timeout)
+        except queue.Empty:
+            diag = " | ".join(tail_lines)
+            self.stop_hardware_sim()
+            raise RuntimeError(
+                f"虚拟硬件子进程启动超时（{startup_timeout:.1f}s 内未收到 LISTENING 握手）"
+                + (f"：{diag}" if diag else "")
+            )
+
+        if kind != "listening" or not line:
+            diag = " | ".join(tail_lines)
+            self.stop_hardware_sim()
+            raise RuntimeError(
+                f"虚拟硬件子进程启动失败（exit={proc.poll()}）"
+                + (f"：{diag}" if diag else "")
+            )
+
+        parts = line.split()
+        if len(parts) < 2 or "://" not in parts[1]:
+            self.stop_hardware_sim()
+            raise RuntimeError(f"虚拟硬件子进程握手格式无效：{line!r}")
+        endpoint = parts[1]
 
         if proc.poll() is not None:
-            err_out = proc.stderr.read().strip() if proc.stderr is not None else ""
+            diag = " | ".join(tail_lines)
             self.stop_hardware_sim()
-            raise RuntimeError(f"虚拟硬件子进程启动失败（exit={proc.returncode}）：{err_out}")
+            raise RuntimeError(f"虚拟硬件子进程在握手后意外退出（exit={proc.returncode}）：{diag}")
 
         return endpoint
 
     def stop_hardware_sim(self) -> None:
         """安全终止并回收外部虚拟硬件子进程。"""
+        fin = getattr(self, "_hw_sim_finalizer", None)
+        self._hw_sim_finalizer = None
+        if fin is not None:
+            fin.detach()
+
         proc = getattr(self, "_hw_sim_proc", None)
         self._hw_sim_proc = None
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-        finally:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError as exc:
-                        LOG.debug("关闭虚拟硬件子进程管道失败：%s", exc)
+        drain = getattr(self, "_hw_sim_drain", None)
+        self._hw_sim_drain = None
+        if proc is not None:
+            _reap_hw_sim_proc(proc)
+        if drain is not None and drain.is_alive():
+            drain.join(timeout=1.0)
 
     # ================================================================== #
 

@@ -2798,7 +2798,87 @@ def test_hardware_sim_tcp_roundtrip() -> None:
         ctl.stop_hardware_sim()
         ctl.stop_hardware_sim()  # 重复回收必须安全
 
-    ok("外部虚拟硬件发包台：TCP 真实收发 / 多协议 / 回放 / 下行控制 / 子进程助手")
+    # 5. UDP 环回收发与下行控制
+    udp_srv = HardwareSimServer(protocol="mcu_servo", transport="udp", port=0, rate_hz=40.0)
+    udp_srv.start()
+    try:
+        assert udp_srv.bound_port > 0
+        rx_udp = bytearray()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as usock:
+            usock.settimeout(0.5)
+            usock.sendto(b"SET GAIN 1.8\n", ("127.0.0.1", udp_srv.bound_port))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    pkt, _ = usock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                rx_udp.extend(pkt)
+                if b"\xaa\x55" in rx_udp and abs(udp_srv.state()["gain"] - 1.8) < 1e-6:
+                    break
+        assert b"\xaa\x55" in rx_udp, "UDP 环回未收到 AA55 帧"
+        assert udp_srv.state()["gain"] == 1.8
+    finally:
+        udp_srv.stop()
+
+    # 6. backlash_deg 反向扫掠机械滞后角偏移验证
+    import struct as _struct
+    bl_srv = HardwareSimServer(protocol="mcu_servo", transport="tcp", port=0, rate_hz=120.0, backlash_deg=4.5)
+    bl_srv.start()
+    try:
+        dec = StreamDecoder(FrameSpec(header=b"\xaa\x55", length_size=2))
+        fwd_azs: list[float] = []
+        rev_azs: list[float] = []
+        with socket.create_connection(("127.0.0.1", bl_srv.bound_port), timeout=2.0) as sock:
+            sock.settimeout(0.5)
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and (len(fwd_azs) < 5 or len(rev_azs) < 5):
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                for fr in dec.feed(chunk):
+                    if len(fr) >= 15 and fr[4] == 0x01:
+                        az_deg = _struct.unpack_from("<i", fr, 9)[0] / 100.0
+                        direction = _struct.unpack_from("<b", fr, 13)[0]
+                        if direction > 0:
+                            fwd_azs.append(az_deg)
+                        elif direction < 0:
+                            rev_azs.append(az_deg)
+        assert fwd_azs and rev_azs, f"未采集到正反双方向扫掠帧：{len(fwd_azs)} / {len(rev_azs)}"
+        assert all(abs((az % 6.0) - 0.0) < 0.02 or abs((az % 6.0) - 6.0) < 0.02 for az in fwd_azs), fwd_azs
+        assert all(abs(((az + 4.5) % 6.0) - 0.0) < 0.02 or abs(((az + 4.5) % 6.0) - 6.0) < 0.02 for az in rev_azs), rev_azs
+    finally:
+        bl_srv.stop()
+
+    # 7. 空 replay_file 显式报错 & launch_hardware_sim 失败/超时防护
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        empty_bin = Path(td) / "empty.bin"
+        empty_bin.write_bytes(b"")
+        bad_srv = HardwareSimServer(protocol="mcu_servo", transport="tcp", port=0, replay_file=empty_bin)
+        try:
+            bad_srv.start()
+            raise AssertionError("空 replay_file 应显式抛出 ValueError")
+        except ValueError:
+            pass
+        finally:
+            bad_srv.stop()
+
+        try:
+            ctl.launch_hardware_sim(protocol="invalid_proto_xyz", port=0)
+            raise AssertionError("非法协议应导致 launch_hardware_sim 抛出 RuntimeError")
+        except RuntimeError:
+            assert getattr(ctl, "_hw_sim_proc", None) is None, "启动失败后未清理子进程句柄"
+
+        try:
+            ctl.launch_hardware_sim(protocol="ti_mmwave", port=0, startup_timeout=0.0001)
+            raise AssertionError("极短超时应触发 RuntimeError")
+        except RuntimeError:
+            assert getattr(ctl, "_hw_sim_proc", None) is None, "超时后未清理子进程句柄"
+
+    ok("外部虚拟硬件发包台：TCP/UDP 收发 / backlash 滞后 / 多协议 / 空回放拦截 / 子进程超时防护")
 
 
 def main() -> int:
