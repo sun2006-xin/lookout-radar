@@ -2482,6 +2482,192 @@ def test_h1_h2_i1_runtime_and_geodesy() -> None:
     ok("H1/H2/I1 完整软件地基（WGS84-ENU/RSF2索引/原始瀑布图/CRC多目标/Headless引擎/MCAP分块/WS鉴权）")
 
 
+def test_wire_encoders_icd() -> None:
+    """Task 1: 真实线协议编码器严格对齐公开 ICD 并通过生产驱动与 StreamDecoder 解析。"""
+    import struct
+    from radarscope.core.custom_proto import _crc16_modbus
+    from radarscope.core.wire_encoders import (
+        TI_MAGIC,
+        encode_car_pose_frame,
+        encode_ld19_packet,
+        encode_ld2450_frame,
+        encode_mcu_polar_frame,
+        encode_ti_tlv_packet,
+        parse_host_command,
+    )
+    from radarscope.drivers.ld2450 import LD2450Driver
+    from radarscope.drivers.ldlidar import LDLidarDriver, crc8 as ld19_crc8, parse_packet as ld19_parse
+    from radarscope.drivers.ti_mmwave import TIMmWaveDriver, parse_ti_tlv_packet
+
+    # 1. TI mmWave UART TLV (TLV 1 + TLV 7)
+    pts = [(3.0, 8.0, 1.5, -2.2, 24.0), (-1.5, 4.0, 0.2, 1.0, 18.5)]
+    pkt_std = encode_ti_tlv_packet(frame_no=7, points=pts)
+    magic, ver, tot, plat, fno, cycles, nobj, ntlv, subf = struct.unpack_from("<8s8I", pkt_std, 0)
+    assert magic == TI_MAGIC
+    assert ver == 0x03060000
+    assert tot == len(pkt_std)
+    assert plat == 0x6843
+    assert fno == 7 and cycles == 7000 and nobj == 2 and ntlv == 2 and subf == 0
+    # 40 + (8 + 2*16) + (8 + 2*4) = 96
+    assert tot == 96, f"TLV 1+7 包长应为 96，实际 {tot}"
+    tgts_ti, meta_ti = parse_ti_tlv_packet(pkt_std)
+    assert len(tgts_ti) == 2 and meta_ti["ti_frame"] == 7
+    assert abs(tgts_ti[0].x - 3.0) < 1e-5 and abs(tgts_ti[0].y - 8.0) < 1e-5 and abs(tgts_ti[0].z - 1.5) < 1e-5
+
+    # 1b. TI mmWave 压缩点云 TLV 1020 + Range Profile TLV 2 + Tracker TLV 1010
+    rp = [0.1, 0.5, 0.9, 0.2]
+    tracks = [(42, 2.0, 6.0, 0.5, -0.3, 0.4, 0.0)]
+    pkt_cmp = encode_ti_tlv_packet(
+        frame_no=9, points=pts, range_profile=rp, tracks=tracks, include_compressed=True,
+    )
+    magic2, _, tot2, _, fno2, _, nobj2, ntlv2, _ = struct.unpack_from("<8s8I", pkt_cmp, 0)
+    assert magic2 == TI_MAGIC and tot2 == len(pkt_cmp) and fno2 == 9 and nobj2 == 2 and ntlv2 == 3
+    off = 40
+    found_tlvs: dict[int, bytes] = {}
+    for _ in range(ntlv2):
+        t_type, t_len = struct.unpack_from("<2I", pkt_cmp, off)
+        found_tlvs[t_type] = pkt_cmp[off + 8: off + 8 + t_len]
+        off += 8 + t_len
+    assert off == tot2
+    assert set(found_tlvs.keys()) == {1020, 2, 1010}
+    assert len(found_tlvs[1020]) == 20 + 2 * 8
+    units = struct.unpack_from("<5f", found_tlvs[1020], 0)
+    assert all(u > 0.0 for u in units)
+    assert len(found_tlvs[2]) == 2 * len(rp)
+    rp_vals = [v / 256.0 for v in struct.unpack(f"<{len(rp)}H", found_tlvs[2])]
+    assert all(abs(a - b) < 0.01 for a, b in zip(rp_vals, rp))
+    assert len(found_tlvs[1010]) == 28
+
+    # 2. HLK-LD2450 30B bit15 符号位编码 + 实机驱动还原
+    f_ld2450 = encode_ld2450_frame([(-45, 350, -120, 300), (1713, -782, 55, 250)])
+    assert len(f_ld2450) == 30
+    assert f_ld2450[:4] == b"\xaa\xff\x03\x00" and f_ld2450[-2:] == b"\x55\xcc"
+    # -45 必须编码为 0x002D（bit15=0），不可为补码 0xFFD3
+    assert struct.unpack_from("<H", f_ld2450, 4)[0] == 45
+    assert struct.unpack_from("<H", f_ld2450, 6)[0] == (0x8000 | 350)
+    assert f_ld2450[4 + 16: 4 + 24] == b"\x00" * 8
+    # 超过 3 个只取前 3 个
+    assert len(encode_ld2450_frame([(100, 200, 0, 100)] * 5)) == 30
+
+    # 3. LD19 47B + 标准 CRC8 + 跨 0° + 不足 12 点补 0
+    f_ld19 = encode_ld19_packet(359.0, 10.0, [1.0 + i * 0.1 for i in range(12)], speed_dps=2160, ts_ms=30500)
+    assert len(f_ld19) == 47 and f_ld19[:2] == b"\x54\x2c"
+    assert f_ld19[46] == ld19_crc8(f_ld19[:46])
+    assert struct.unpack_from("<H", f_ld19, 44)[0] == 500  # 30500 % 30000
+    ld_parsed = ld19_parse(f_ld19)
+    assert ld_parsed is not None
+    ld_pts, ld_info = ld_parsed
+    assert len(ld_pts) == 12 and abs(ld_info["span_deg"] - 11.0) < 1e-6
+    assert abs(ld_pts[0][0] - 359.0) < 1e-6 and abs(ld_pts[0][1] - 1.0) < 1e-6
+    f_ld19_short = encode_ld19_packet(0.0, 5.0, [2.0, 3.0])
+    assert len(f_ld19_short) == 47 and f_ld19_short[46] == ld19_crc8(f_ld19_short[:46])
+    assert struct.unpack_from("<HB", f_ld19_short, 6 + 2 * 3) == (0, 0)
+
+    # 4. MCU AA 55 极坐标帧 + Car Pose 帧 + StreamDecoder 粘包/半包切帧
+    samples = [(2.5, 0.8), (6.25, 0.4)]
+    f_mcu = encode_mcu_polar_frame(ts_ms=123456, az_deg=-35.5, direction=1, samples=samples)
+    assert f_mcu[:2] == b"\xaa\x55"
+    plen_m = struct.unpack_from("<H", f_mcu, 2)[0]
+    assert plen_m == 1 + 4 + 4 + 1 + 1 + 5 * len(samples) + 2
+    assert len(f_mcu) == 4 + plen_m
+    assert f_mcu[4] == 0x01
+    assert struct.unpack_from("<i", f_mcu, 9)[0] == -3550
+    assert struct.unpack_from("<H", f_mcu, len(f_mcu) - 2)[0] == _crc16_modbus(f_mcu[:-2])
+
+    f_pose = encode_car_pose_frame(ts_ms=654321, x=1.5, y=-2.0, yaw_deg=45.0, vx=0.5, vy=-0.1)
+    assert len(f_pose) == 31 and f_pose[:2] == b"\xaa\x55"
+    assert struct.unpack_from("<HB", f_pose, 2) == (27, 0x02)
+    assert struct.unpack_from("<H", f_pose, 29)[0] == _crc16_modbus(f_pose[:-2])
+
+    mcu_dec = StreamDecoder(FrameSpec(header=b"\xaa\x55", length_size=2))
+    stream_blob = b"\x00\xff\x12" + f_mcu + f_pose
+    got_frames = []
+    for off_i in range(0, len(stream_blob), 5):  # 故意按 5B 半包切片喂入
+        got_frames.extend(mcu_dec.feed(stream_blob[off_i: off_i + 5]))
+    assert got_frames == [f_mcu, f_pose], f"AA 55 粘包/半包切帧失败: {len(got_frames)}"
+
+    from radarscope.core.transport import TransportError
+
+    # 5. 生产驱动端到端文件回放解析验证
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        # 5a. TIMmWaveDriver
+        ti_path = Path(td) / "enc_ti.bin"
+        ti_path.write_bytes(b"\x99\x88" + pkt_std + pkt_cmp)
+        ti_drv = TIMmWaveDriver()
+        ti_drv.open(endpoint=f"file://{ti_path}?chunk=19&interval=0.0&loop=0")
+        ti_fr = None
+        for _ in range(30):
+            try:
+                ti_fr = ti_drv.read()
+            except TransportError:
+                break
+            if ti_fr is not None:
+                break
+        ti_drv.close()
+        assert ti_fr is not None and len(ti_fr.targets) >= 1
+
+        # 5b. LD2450Driver
+        ld2450_path = Path(td) / "enc_ld2450.bin"
+        ld2450_path.write_bytes(b"\x11\x22" + f_ld2450)
+        d2450 = LD2450Driver()
+        d2450.open(endpoint=f"file://{ld2450_path}?chunk=7&interval=0.0&loop=0")
+        fr2450 = None
+        for _ in range(20):
+            try:
+                fr2450 = d2450.read()
+            except TransportError:
+                break
+            if fr2450 is not None:
+                break
+        d2450.close()
+        assert fr2450 is not None and len(fr2450.targets) == 2
+        assert abs(fr2450.targets[0].x - (-0.045)) < 1e-6
+        assert abs(fr2450.targets[0].y - 0.350) < 1e-6
+
+        # 5c. LDLidarDriver（碎片 chunk=13 读完 3 帧）
+        ld19_path = Path(td) / "enc_ld19.bin"
+        ld19_path.write_bytes(b"\xaa\xbb" + f_ld19 * 3)
+        d19 = LDLidarDriver()
+        d19.open(endpoint=f"file://{ld19_path}?chunk=13&interval=0.0&loop=0")
+        fr19 = None
+        for _ in range(30):
+            try:
+                cur = d19.read()
+            except TransportError:
+                break
+            if cur is not None:
+                fr19 = cur
+        d19.close()
+        assert fr19 is not None and d19._good == 3 and d19._bad == 0
+
+    # 6. parse_host_command (文本命令行 + MCU 二进制控制命令 + CRC 校验)
+    c1 = parse_host_command(b"sensorStop\r\n")
+    assert c1["cmd"] == "sensorStop" and c1["args"] == [] and c1["params"] == {} and c1["raw"] == b"sensorStop\r\n"
+    c2 = parse_host_command(b"SET GAIN 1.5\n")
+    assert c2["cmd"] == "SET" and c2["args"] == ["GAIN", "1.5"] and abs(c2["params"]["gain"] - 1.5) < 1e-9
+    c3 = parse_host_command(b"SET STC 0.6")
+    assert abs(c3["params"]["stc"] - 0.6) < 1e-9
+    c4 = parse_host_command(b"SET FTC 0.3")
+    assert abs(c4["params"]["ftc"] - 0.3) < 1e-9
+    c5 = parse_host_command(b"SET RANGE 50.0")
+    assert abs(c5["params"]["range"] - 50.0) < 1e-9
+    c6 = parse_host_command(b"SET RATE 20.0")
+    assert abs(c6["params"]["rate"] - 20.0) < 1e-9
+    c7 = parse_host_command(b"channelCfg 15 7 0\n")
+    assert c7["cmd"] == "channelCfg" and c7["args"] == ["15", "7", "0"]
+
+    cmd_body = b"SET GAIN 2.5"
+    bin_hdr = b"\xaa\x55" + struct.pack("<HB", 1 + len(cmd_body) + 2, 0x03) + cmd_body
+    bin_ok = bin_hdr + struct.pack("<H", _crc16_modbus(bin_hdr))
+    c_bin = parse_host_command(bin_ok)
+    assert c_bin["cmd"] == "SET" and abs(c_bin["params"]["gain"] - 2.5) < 1e-9
+    bin_bad = bin_ok[:-1] + bytes([bin_ok[-1] ^ 0xFF])
+    c_bad = parse_host_command(bin_bad)
+    assert c_bad == {"cmd": "", "error": "crc", "raw": bin_bad}
+
+    ok("线协议编码器：TI TLV(1/7/2/1010/1020) / LD2450 / LD19 CRC8 / MCU AA55 / 控制命令")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -2505,7 +2691,7 @@ def main() -> int:
                test_mission_recorder_and_recompute_compare, test_hardware_readiness_guards,
                test_digital_twins_and_ew_battlefields, test_universal_protocol_and_history_db,
                test_phase0_foundation_hardening, test_g1_protocols_and_g2_eval,
-               test_h1_h2_i1_runtime_and_geodesy):
+               test_h1_h2_i1_runtime_and_geodesy, test_wire_encoders_icd):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0
