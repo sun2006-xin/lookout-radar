@@ -3393,6 +3393,152 @@ def test_servo_backlash_and_mobile_car_stabilization() -> None:
     ok("舵机往返角回差标定 + Body/World 稳态 + 多普勒自速补偿 + pipeline 幂等")
 
 
+def test_link_console_widget() -> None:
+    """Task 6: 链路与 MCU 协议控制台 Dock、签名库扩展与主窗体集成。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5.QtWidgets import QApplication
+    from radarscope.core.calibration import SweepCalib
+    from radarscope.core.model import RadarFrame, Target
+    from radarscope.ui.linkconsole import LinkConsoleWidget
+    from radarscope.ui.linkdialog import detect_frame_hints
+    from radarscope.ui.mainwindow import MainWindow
+
+    # 1. 签名库命中 TI mmWave TLV / AIS !AIVDM / ADS-B MSG,
+    ti_sample = b"\x02\x01\x04\x03\x06\x05\x08\x07\x00\x00\x00\x00"
+    ais_sample = b"!AIVDM,1,1,,B,15M67FC000G?ufbE`FepT@3n00Sa,0*5C\r\n"
+    sbs_sample = b"MSG,3,1,1,4CA123,1,2026/11/27,12:00:00.000,2026/11/27,12:00:00.000,,10000,,,51.5,-0.1,,,0,0,0,0\r\n"
+    hints = detect_frame_hints(ti_sample + ais_sample + sbs_sample)
+    assert any("TI" in h for h in hints), f"应命中 TI mmWave 签名: {hints}"
+    assert any("AIS" in h for h in hints), f"应命中 AIS 签名: {hints}"
+    assert any("MSG," in h or "ADS-B" in h for h in hints), f"应命中 SBS-1 签名: {hints}"
+
+    # 2. 无头实例化 LinkConsoleWidget，测试遥测、语义树、标定、TX 下发与 grab() 渲染
+    _app = QApplication.instance() or QApplication([])
+    console = LinkConsoleWidget()
+    console.update_telemetry(
+        rx_bps=12800.0,
+        fps=20.0,
+        good_frames=88,
+        bad_frames=2,
+        resyncs=3,
+        meta={
+            "ti_frame": 88,
+            "sweep_dir": 1,
+            "carrier_pose": {"x": 1.5, "y": 2.5, "yaw_deg": 45.0},
+        },
+        cmd_status="ok:sensorStart",
+    )
+    console.append_tx_log("已连接测试链路")
+    assert console.meta_tree.topLevelItemCount() >= 3
+
+    calib_events: list[tuple[SweepCalib, bool]] = []
+    console.calibChanged.connect(lambda c, wf: calib_events.append((c, wf)))
+    console.sp_fwd_bias.setValue(2.5)
+    console.sp_rev_bias.setValue(-2.5)
+    console.sp_mount_yaw.setValue(90.0)
+    console.sp_mount_dx.setValue(0.4)
+    console.sp_mount_dy.setValue(0.8)
+    console.chk_world_frame.setChecked(True)
+    cur_c, cur_wf = console.current_calib()
+    assert isinstance(cur_c, SweepCalib)
+    assert abs(cur_c.forward_offset_deg - 2.5) < 1e-6
+    assert abs(cur_c.reverse_offset_deg + 2.5) < 1e-6
+    assert abs(cur_c.mount_yaw_deg - 90.0) < 1e-6
+    assert abs(cur_c.mount_dx_m - 0.4) < 1e-6
+    assert abs(cur_c.mount_dy_m - 0.8) < 1e-6
+    assert cur_wf is True and len(calib_events) >= 1 and calib_events[-1][1] is True
+
+    tx_packets: list[bytes] = []
+    console.sendRequested.connect(tx_packets.append)
+    console.ed_tx.setText("sensorStart")
+    console.btn_send.click()
+    assert tx_packets[-1] == b"sensorStart\n", tx_packets
+
+    hex_idx = console.cb_tx_mode.findData("hex")
+    assert hex_idx >= 0
+    console.cb_tx_mode.setCurrentIndex(hex_idx)
+    console.ed_tx.setText("AA 55 01 02")
+    console.btn_send.click()
+    assert tx_packets[-1] == b"\xaa\x55\x01\x02", tx_packets
+
+    sim_launches: list[tuple[str, int]] = []
+    sim_stops: list[bool] = []
+    console.simLaunchRequested.connect(lambda p, port: sim_launches.append((p, port)))
+    console.simStopRequested.connect(lambda: sim_stops.append(True))
+    console.btn_sim_start.click()
+    console.btn_sim_stop.click()
+    assert len(sim_launches) == 1 and len(sim_stops) == 1
+
+    console.resize(420, 620)
+    pm = console.grab()
+    assert not pm.isNull() and pm.width() > 0 and pm.height() > 0
+    console.close()
+
+    # 3. MainWindow 停靠页签、TX 下发、标定同步与帧遥测喂入
+    w = MainWindow()
+    w.show()
+    try:
+        _app.processEvents()
+        assert hasattr(w, "link_console") and hasattr(w, "dock_link")
+        assert w.dock_link in w.tabifiedDockWidgets(w.dock_scope), "dock_link 应与 dock_scope 共页停靠"
+        assert w.link_console.minimumSizeHint().width() <= 450
+
+        # 未连接时诚实返回 False 且不抛异常
+        assert w.send_driver_command(b"sensorStart\n") is False
+
+        # 连接支持 set_control(raw=...) 的模拟驱动对象
+        sent_raw: list[bytes] = []
+
+        class _CtlDrv:
+            id = "mock_ctl"
+            supports_control = True
+
+            def set_control(self, **kwargs) -> bool:
+                if "raw" in kwargs:
+                    sent_raw.append(bytes(kwargs["raw"]))
+                    return True
+                return False
+
+            def control_state(self) -> dict:
+                return {"last_cmd_status": "ok"}
+
+            def describe(self) -> str:
+                return "MockCtl"
+
+            def close(self) -> None:
+                pass
+
+        w.driver = _CtlDrv()
+        try:
+            w.link_console.sendRequested.emit(b"SET GAIN 1.5\n")
+            _app.processEvents()
+            assert sent_raw == [b"SET GAIN 1.5\n"], sent_raw
+        finally:
+            w.driver = None
+
+        w.link_console.sp_fwd_bias.setValue(3.0)
+        w.link_console.chk_world_frame.setChecked(True)
+        _app.processEvents()
+        assert abs(w._sweep_calib.forward_offset_deg - 3.0) < 1e-6
+        assert w._world_frame is True
+
+        # 喂入单帧更新链路遥测
+        fr = RadarFrame(
+            timestamp=time.monotonic(),
+            targets=[Target(x=1.0, y=3.0, snr=0.9)],
+            meta={"good_frames": 12, "bad_frames": 1, "resyncs": 1, "ti_frame": 12},
+        )
+        w._on_frame(fr)
+        _app.processEvents()
+        assert "12" in w.link_console.lbl_good.text()
+        assert w.link_console.meta_tree.topLevelItemCount() >= 1
+    finally:
+        w.close()
+
+    ok("LinkConsoleWidget + 签名库扩展 + MainWindow 链路控制台集成")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -3419,7 +3565,8 @@ def main() -> int:
                test_h1_h2_i1_runtime_and_geodesy, test_wire_encoders_icd,
                test_hardware_sim_tcp_roundtrip, test_complex_icd_resync_fixtures,
                test_ti_tlv1020_and_bidirectional_control,
-               test_servo_backlash_and_mobile_car_stabilization):
+               test_servo_backlash_and_mobile_car_stabilization,
+               test_link_console_widget):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

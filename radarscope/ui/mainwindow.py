@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
 
 from ..core import cpa, pipeline
 from ..core.aisfeed import AisFeed
+from ..core.calibration import SweepCalib
 from ..core.forwarder import Forwarder
 from ..core.nmea_nav import NmeaOwnShip
 from ..core.alarm import DEFAULT_RULES, AlarmEngine, merge_rules, rules_from_json
@@ -38,6 +39,7 @@ from .ascope import AScopeWidget
 from .calibrationwizard import CalibrationWizard
 from .eventlog import EventLog
 from .history import HistoryPanel
+from .linkconsole import LinkConsoleWidget
 from .linkdialog import LinkDialog
 from .maplayer import MapLayer
 from .pluginsdialog import PluginsDialog
@@ -165,6 +167,9 @@ class MainWindow(ConnectionController, ExportController,
         self._own_x = 0.0
         self._own_y = 0.0
         self._tm_t = 0.0
+        self._sweep_calib = SweepCalib()
+        self._world_frame = False
+        self._link_t = 0.0
 
         self._build_ui()
         self._restore()
@@ -310,10 +315,23 @@ class MainWindow(ConnectionController, ExportController,
         self.dock_zones.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         self.addDockWidget(Qt.RightDockWidgetArea, self.dock_zones)
 
+        self.link_console = LinkConsoleWidget(self)
+        self.link_console.sendRequested.connect(self.send_driver_command)
+        self.link_console.calibChanged.connect(self._on_calib_changed)
+        self.link_console.simLaunchRequested.connect(self._on_sim_launch_requested)
+        self.link_console.simStopRequested.connect(self._on_sim_stop_requested)
+        self.dock_link = QDockWidget("链路与协议台", self)
+        self.dock_link.setObjectName("dock_link")
+        self.dock_link.setWidget(self.link_console)
+        self.dock_link.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.dock_link)
+
         self.tabifyDockWidget(self.dock_scope, self.dock_ew)
         self.tabifyDockWidget(self.dock_scope, self.dock_zones)
+        self.tabifyDockWidget(self.dock_scope, self.dock_link)
         self.dock_ew.hide()
         self.dock_zones.hide()
+        self.dock_link.show()
         self.dock_scope.show()
         self.dock_scope.raise_()
         self._sync_dock_chrome()
@@ -328,7 +346,7 @@ class MainWindow(ConnectionController, ExportController,
         self.addDockWidget(Qt.RightDockWidgetArea, self.dock_near)
         self.dock_near.hide()
 
-        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_near):
+        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near):
             dk.topLevelChanged.connect(lambda _f, d=dk: self._on_dock_top_level_changed(d))
 
         tb = QToolBar()
@@ -731,7 +749,7 @@ class MainWindow(ConnectionController, ExportController,
         m_layout.addAction("重置默认布局", lambda: self._apply_workspace_preset("full"))
 
         m_docks = m_view.addMenu("停靠面板")
-        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_near):
+        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near):
             m_docks.addAction(dk.toggleViewAction())
         m_docks.addSeparator()
         m_docks.addAction("全部面板归位右侧", self._redock_all_panels)
@@ -885,11 +903,15 @@ class MainWindow(ConnectionController, ExportController,
         if wstate is not None:
             self.restoreState(wstate)
             self.dock_scope.show()
+            if not self.dock_link.isFloating() and self.dock_link not in self.tabifiedDockWidgets(self.dock_scope):
+                self.tabifyDockWidget(self.dock_scope, self.dock_link)
+            self.dock_link.show()
+            self.dock_scope.raise_()
         if not self.sim_station.active():
             self.dock_ew.hide()
             self.dock_zones.hide()
         # 防止之前意外把主波形/航迹台拖成居中悬空浮动框导致无法操作或重启仍卡在中间
-        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_near):
+        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near):
             if dk.isFloating():
                 dk.setTitleBarWidget(None)
         if self.dock_scope.isFloating() and not self.sim_station.active():
@@ -1024,11 +1046,13 @@ class MainWindow(ConnectionController, ExportController,
 
     def _redock_all_panels(self) -> None:
         """强制把所有（含意外拖出的）停靠面板归位到右侧停靠区，并恢复标准页签叠放。"""
-        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_near):
+        for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near):
             dk.setFloating(False)
             self.addDockWidget(Qt.RightDockWidgetArea, dk)
         self.tabifyDockWidget(self.dock_scope, self.dock_ew)
         self.tabifyDockWidget(self.dock_scope, self.dock_zones)
+        self.tabifyDockWidget(self.dock_scope, self.dock_link)
+        self.dock_link.show()
         self.dock_scope.show()
         self.dock_scope.raise_()
         if hasattr(self, "resizeDocks"):
@@ -1040,12 +1064,15 @@ class MainWindow(ConnectionController, ExportController,
         self._redock_all_panels()
         self.dock_ew.show()
         self.dock_zones.show()
+        self.dock_link.show()
         self.tabifyDockWidget(self.dock_scope, self.dock_ew)
         self.tabifyDockWidget(self.dock_scope, self.dock_zones)
+        self.tabifyDockWidget(self.dock_scope, self.dock_link)
 
         if preset == "minimal":
             self.dock_ew.hide()
             self.dock_zones.hide()
+            self.dock_link.hide()
             self.dock_near.hide()
             self.ascope.setVisible(False)
             self.waterfall.setVisible(False)
@@ -1068,6 +1095,7 @@ class MainWindow(ConnectionController, ExportController,
             self.waterfall.setVisible(True)
             self.dock_ew.hide()
             self.dock_zones.hide()
+            self.dock_link.show()
             self.dock_scope.show()
             self.dock_scope.raise_()
         self._sync_dock_chrome()
@@ -1123,6 +1151,7 @@ class MainWindow(ConnectionController, ExportController,
             (self.dock_scope, "雷达波形与航迹台"),
             (self.dock_ew, "电子战与场景控制台"),
             (self.dock_zones, "防区与协议快速台"),
+            (self.dock_link, "链路与协议台"),
             (self.dock_near, "近距监视（2 m 量程）"),
         ):
             dock.setWindowTitle(tr(key))
@@ -1227,6 +1256,15 @@ class MainWindow(ConnectionController, ExportController,
     # ================================================================== #
     # 连接 / 断开
     # ================================================================== #
+    def _get_calib_and_world(self) -> tuple[SweepCalib, bool]:
+        """向后台 ReaderThread 提供最新的舵机回差标定参数与世界稳定模式开关。"""
+        return self._sweep_calib, bool(self._world_frame)
+
+    def _on_calib_changed(self, calib: SweepCalib, world_frame: bool) -> None:
+        """同步链路控制台微调的舵机回差/安装偏置与世界坐标模式。"""
+        self._sweep_calib = calib
+        self._world_frame = bool(world_frame)
+
     def _process_frame_bg(self, f):
         """在 ReaderThread 后台线程完成掩膜/杂波图抑制与电子站干扰合成，真正解除主线程阻塞。"""
         now = f.timestamp or time.monotonic()
@@ -1258,7 +1296,8 @@ class MainWindow(ConnectionController, ExportController,
         else:
             try:
                 f = pipeline.normalize(
-                    frame, self.caps, threshold=self._thresh, cfar_mode=self._cfar_mode
+                    frame, self.caps, threshold=self._thresh, cfar_mode=self._cfar_mode,
+                    calib=self._sweep_calib, world_frame=self._world_frame,
                 )
             except Exception as exc:
                 self._log_level("warn", f"数据解析异常（已跳过该帧）：{exc}")
@@ -1414,11 +1453,12 @@ class MainWindow(ConnectionController, ExportController,
 
         # ---- 刷新率 ----
         self._frames += 1
-        el = time.monotonic() - self._fps_t
+        mono_now = time.monotonic()
+        el = mono_now - self._fps_t
         if el >= 1.0:
             self._fps = self._frames / el
             self._frames = 0
-            self._fps_t = time.monotonic()
+            self._fps_t = mono_now
             # 好帧/坏帧：借 STM32 radar host 的做法 —— 接线接反或波特率不对时，
             # 帧率看着正常但坏帧会一路涨，这是最快的定位线索。
             meta = frame.meta or {}
@@ -1430,6 +1470,24 @@ class MainWindow(ConnectionController, ExportController,
                     txt += "  ⚠ 坏帧偏多，检查波特率/接线"
             self.status_right.setText(txt)
             self._update_status_telemetry()
+
+        if el >= 1.0 or (mono_now - self._link_t) >= 0.15:
+            self._link_t = mono_now
+            link_meta = f.meta or frame.meta or {}
+            good_cnt = int(link_meta.get("good_frames", link_meta.get("good", 0)) or 0)
+            bad_cnt = int(link_meta.get("bad_frames", link_meta.get("bad", 0)) or 0)
+            resync_cnt = int(link_meta.get("resyncs", link_meta.get("resync_count", 0)) or 0)
+            rx_bps = float(link_meta.get("rx_bps", getattr(self.driver, "rx_bps", 0.0)) or 0.0)
+            cmd_st = str(link_meta.get("cmd_status", "") or "")
+            self.link_console.update_telemetry(
+                rx_bps=rx_bps,
+                fps=self._fps,
+                good_frames=good_cnt,
+                bad_frames=bad_cnt,
+                resyncs=resync_cnt,
+                meta=link_meta,
+                cmd_status=cmd_st,
+            )
 
         if now - self._table_t > 0.15:
             self._table_t = now

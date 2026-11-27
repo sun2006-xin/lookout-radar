@@ -125,7 +125,7 @@ class ReaderThread(QThread):
 
     def __init__(self, driver, parent=None, caps=None,
                  thresh_getter=None, cfar_getter=None, stall_timeout_s: float = 0.0,
-                 post_processor=None):
+                 post_processor=None, calib_getter=None):
         super().__init__(parent)
         self.driver = driver
         self._caps = caps
@@ -133,6 +133,7 @@ class ReaderThread(QThread):
         self._cfar_getter = cfar_getter or (lambda: "auto")
         self._stall_timeout_s = max(0.0, float(stall_timeout_s))
         self._post_processor = post_processor
+        self._calib_getter = calib_getter
         self._alive = True
 
     def stop(self) -> None:
@@ -151,11 +152,16 @@ class ReaderThread(QThread):
                 last_rx = time.monotonic()
                 if self._caps is not None:
                     try:
+                        calib_val, world_flag = (
+                            self._calib_getter() if self._calib_getter is not None else (None, False)
+                        )
                         frame = pipeline.normalize(
                             frame,
                             self._caps,
                             threshold=float(self._thresh_getter()),
                             cfar_mode=str(self._cfar_getter()),
+                            calib=calib_val,
+                            world_frame=bool(world_flag),
                         )
                         if self._post_processor is not None:
                             frame = self._post_processor(frame)
@@ -364,6 +370,7 @@ class ConnectionController:
             cfar_getter=lambda: getattr(self, "_cfar_mode", "auto"),
             stall_timeout_s=5.0 if is_live_hw else 0.0,
             post_processor=getattr(self, "_process_frame_bg", None),
+            calib_getter=getattr(self, "_get_calib_and_world", None),
         )
         self.reader.frameReady.connect(self._on_frame)
         self.reader.failed.connect(self._on_failed)
@@ -600,6 +607,127 @@ class ConnectionController:
             _reap_hw_sim_proc(proc)
         if drain is not None and drain.is_alive():
             drain.join(timeout=1.0)
+
+    def send_driver_command(self, raw_bytes: bytes) -> bool:
+        """向当前已连接驱动下发原始控制字节流，未连接或不支持时诚实记入日志。"""
+        payload = bytes(raw_bytes or b"")
+        lc = getattr(self, "link_console", None)
+        if not payload:
+            msg = "TX 未发送：指令内容为空"
+            self.log.push("warn", msg)
+            if lc is not None:
+                lc.append_tx_log(msg)
+                lc.set_cmd_status("empty")
+            return False
+
+        drv = getattr(self, "driver", None)
+        if drv is None:
+            msg = "TX 未发送：当前尚未连接设备"
+            self.log.push("warn", msg)
+            if lc is not None:
+                lc.append_tx_log(msg)
+                lc.set_cmd_status("未连接")
+            return False
+
+        from ..core.driver import RadarDriver
+
+        set_ctl = getattr(drv, "set_control", None)
+        supports = bool(getattr(drv, "supports_control", False))
+        if set_ctl is None or (not supports and type(drv).set_control is RadarDriver.set_control):
+            msg = f"TX 不支持：驱动 {getattr(drv, 'label', type(drv).__name__)} 未启用下行控制"
+            self.log.push("warn", msg)
+            if lc is not None:
+                lc.append_tx_log(msg)
+                lc.set_cmd_status("不支持")
+            return False
+
+        ok = False
+        err_msg = ""
+        try:
+            ok = bool(set_ctl(raw=payload))
+            if not ok and hasattr(drv, "control_state"):
+                st = drv.control_state() or {}
+                if st.get("last_cmd_status") == "empty":
+                    did = getattr(drv, "id", "")
+                    if did == "ld2450":
+                        ok = bool(set_ctl(cmd=payload))
+                    elif did == "ti_mmwave" and all(
+                        32 <= b <= 126 or b in (9, 10, 13) for b in payload
+                    ):
+                        txt = payload.decode("ascii").strip()
+                        if txt:
+                            ok = bool(set_ctl(cmd=txt))
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            ok = False
+
+        preview = payload.decode("ascii", errors="replace").strip()
+        if not preview or any(ord(c) < 32 and c not in "\r\n\t" for c in preview):
+            preview = " ".join(f"{b:02X}" for b in payload[:24]) + ("…" if len(payload) > 24 else "")
+
+        if ok:
+            status_txt = ""
+            if hasattr(drv, "control_state"):
+                status_txt = str((drv.control_state() or {}).get("last_cmd_status", "") or "")
+            self.log.push("ok", f"TX 已发送 ({len(payload)} B): {preview}")
+            if lc is not None:
+                lc.append_tx_log(f"TX OK ({len(payload)} B): {preview}")
+                lc.set_cmd_status(status_txt or "ok")
+            return True
+
+        reason = err_msg
+        if not reason and hasattr(drv, "control_state"):
+            reason = str((drv.control_state() or {}).get("last_cmd_status", "") or "")
+        reason = reason or "驱动拒绝下发"
+        self.log.push("warn", f"TX 下发失败：{reason}")
+        if lc is not None:
+            lc.append_tx_log(f"TX 失败：{reason}")
+            lc.set_cmd_status(reason)
+        return False
+
+    def _on_sim_launch_requested(self, protocol: str, port: int) -> None:
+        """响应链路控制台一键启动外部虚拟硬件子进程，并回填数据源与端点。"""
+        lc = getattr(self, "link_console", None)
+        try:
+            endpoint = self.launch_hardware_sim(protocol=protocol, port=int(port))
+        except Exception as exc:
+            self._log_level("crit", f"外部仿真发射台启动失败：{exc}")
+            if lc is not None:
+                lc.append_tx_log(f"仿真台启动失败：{exc}")
+                lc.set_sim_status(f"启动失败：{exc}", running=False)
+            return
+
+        proto_to_drv = {
+            "ti_mmwave": "ti_mmwave",
+            "ld2450": "ld2450",
+            "ld19": "ldlidar",
+            "mcu_servo": "mcu_servo",
+            "mcu_car": "mcu_car",
+        }
+        want_drv = proto_to_drv.get(protocol, protocol)
+        if hasattr(self, "src_combo"):
+            si = self.src_combo.findData("device")
+            if si >= 0 and self.src_combo.currentIndex() != si:
+                self.src_combo.setCurrentIndex(si)
+        if hasattr(self, "drv_combo"):
+            di = self.drv_combo.findData(want_drv)
+            if di >= 0:
+                self.drv_combo.setCurrentIndex(di)
+        if hasattr(self, "endpoint_combo"):
+            self.endpoint_combo.setCurrentText(endpoint)
+        self._log_level("ok", f"外部仿真发射台已启动：{protocol} @ {endpoint}")
+        if lc is not None:
+            lc.append_tx_log(f"仿真台已就绪：{protocol} @ {endpoint}")
+            lc.set_sim_status(f"运行中 · {endpoint}", running=True)
+
+    def _on_sim_stop_requested(self) -> None:
+        """响应链路控制台停止外部虚拟硬件子进程。"""
+        self.stop_hardware_sim()
+        self._log_level("info", "外部仿真发射台已停止")
+        lc = getattr(self, "link_console", None)
+        if lc is not None:
+            lc.append_tx_log("仿真台已停止")
+            lc.set_sim_status("未启动", running=False)
 
     # ================================================================== #
 

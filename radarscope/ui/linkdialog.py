@@ -27,12 +27,15 @@ from PyQt5.QtWidgets import (
 
 #: 常见雷达协议魔数签名，用于原始流排障时自动识别波特率与驱动匹配情况
 KNOWN_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b"\x02\x01\x04\x03\x06\x05\x08\x07", "TI mmWave TLV (02 01 04 03 06 05 08 07)"),
     (b"\x54\x2c", "思岚/乐动 LD19·LD06 (54 2C)"),
     (b"\xaa\xff\x03\x00", "海凌科 LD2450 (AA FF 03 00)"),
     (b"\xf4\xf3\xf2\xf1", "海凌科 LD2410 (F4 F3 F2 F1)"),
     (b"\xaa\x55", "通用 MCU 帧 (AA 55)"),
     (b"\x59\x59", "北醒 TF 系列 (59 59)"),
     (b"$RATTM", "航海 ARPA NMEA ($RATTM)"),
+    (b"!AIVDM", "航海 AIS NMEA (!AIVDM)"),
+    (b"MSG,", "ADS-B SBS-1 30003 (MSG,)"),
     (b"$TGT", "车载/交通 ASCII ($TGT)"),
     (b"$SCAN", "极坐标文本流 ($SCAN)"),
 )
