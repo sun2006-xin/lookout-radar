@@ -643,10 +643,21 @@ class ConnectionController:
 
         ok = False
         err_msg = ""
+
+        def _safe_control_state() -> dict:
+            fn = getattr(drv, "control_state", None)
+            if fn is None:
+                return {}
+            try:
+                return fn() or {}
+            except Exception as exc:
+                LOG.debug("读取驱动 control_state 失败：%s", exc)
+                return {}
+
         try:
             ok = bool(set_ctl(raw=payload))
             if not ok and hasattr(drv, "control_state"):
-                st = drv.control_state() or {}
+                st = _safe_control_state()
                 if st.get("last_cmd_status") == "empty":
                     did = getattr(drv, "id", "")
                     if did == "ld2450":
@@ -666,9 +677,7 @@ class ConnectionController:
             preview = " ".join(f"{b:02X}" for b in payload[:24]) + ("…" if len(payload) > 24 else "")
 
         if ok:
-            status_txt = ""
-            if hasattr(drv, "control_state"):
-                status_txt = str((drv.control_state() or {}).get("last_cmd_status", "") or "")
+            status_txt = str(_safe_control_state().get("last_cmd_status", "") or "")
             self.log.push("ok", f"TX 已发送 ({len(payload)} B): {preview}")
             if lc is not None:
                 lc.append_tx_log(f"TX OK ({len(payload)} B): {preview}")
@@ -676,8 +685,8 @@ class ConnectionController:
             return True
 
         reason = err_msg
-        if not reason and hasattr(drv, "control_state"):
-            reason = str((drv.control_state() or {}).get("last_cmd_status", "") or "")
+        if not reason:
+            reason = str(_safe_control_state().get("last_cmd_status", "") or "")
         reason = reason or "驱动拒绝下发"
         self.log.push("warn", f"TX 下发失败：{reason}")
         if lc is not None:

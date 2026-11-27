@@ -3517,11 +3517,82 @@ def test_link_console_widget() -> None:
         finally:
             w.driver = None
 
+        # 不支持控制或 set_control/control_state 抛异常时的诚实失败反馈与优雅降级
+        from radarscope.core.driver import RadarDriver
+
+        class _NoCtlDrv(RadarDriver):
+            id = "mock_no_ctl"
+            label = "MockNoCtl"
+            supports_control = False
+
+            def capabilities(self):
+                return None
+
+            def open(self, **kwargs) -> None:
+                pass
+
+            def read(self):
+                return None
+
+            def close(self) -> None:
+                pass
+
+        w.driver = _NoCtlDrv()
+        try:
+            assert w.send_driver_command(b"sensorStart\n") is False
+            assert "不支持" in w.link_console.lbl_cmd_status.text()
+        finally:
+            w.driver = None
+
+        class _BrokenCtlDrv:
+            id = "mock_broken_ctl"
+            supports_control = True
+            fail_set = True
+
+            def set_control(self, **kwargs) -> bool:
+                if self.fail_set:
+                    raise RuntimeError("bus io err")
+                return True
+
+            def control_state(self) -> dict:
+                raise RuntimeError("state query err")
+
+        broken_drv = _BrokenCtlDrv()
+        w.driver = broken_drv
+        try:
+            assert w.send_driver_command(b"sensorStart\n") is False
+            assert "RuntimeError" in w.link_console.lbl_cmd_status.text()
+            broken_drv.fail_set = False
+            assert w.send_driver_command(b"sensorStart\n") is True
+            assert w.link_console.lbl_cmd_status.text() == "ok"
+        finally:
+            w.driver = None
+
+        # _on_sim_launch_requested 异常回填
+        orig_launch = w.launch_hardware_sim
+
+        def _failing_launch(**_kw):
+            raise RuntimeError("port busy")
+
+        w.launch_hardware_sim = _failing_launch
+        try:
+            w.link_console.simLaunchRequested.emit("ti_mmwave", 9100)
+            _app.processEvents()
+            assert "启动失败" in w.link_console.lbl_sim_state.text()
+        finally:
+            w.launch_hardware_sim = orig_launch
+
         w.link_console.sp_fwd_bias.setValue(3.0)
         w.link_console.chk_world_frame.setChecked(True)
         _app.processEvents()
-        assert abs(w._sweep_calib.forward_offset_deg - 3.0) < 1e-6
-        assert w._world_frame is True
+        c_pair, wf_pair = w._get_calib_and_world()
+        assert abs(c_pair.forward_offset_deg - 3.0) < 1e-6 and wf_pair is True
+
+        # _reset_calib() 归零并同步到 MainWindow
+        w.link_console.btn_reset_calib.click()
+        _app.processEvents()
+        c_reset, wf_reset = w._get_calib_and_world()
+        assert abs(c_reset.forward_offset_deg) < 1e-6 and wf_reset is False
 
         # 喂入单帧更新链路遥测
         fr = RadarFrame(

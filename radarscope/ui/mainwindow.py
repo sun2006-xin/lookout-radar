@@ -1258,12 +1258,14 @@ class MainWindow(ConnectionController, ExportController,
     # ================================================================== #
     def _get_calib_and_world(self) -> tuple[SweepCalib, bool]:
         """向后台 ReaderThread 提供最新的舵机回差标定参数与世界稳定模式开关。"""
-        return self._sweep_calib, bool(self._world_frame)
+        with self._bg_lock:
+            return self._sweep_calib, bool(self._world_frame)
 
     def _on_calib_changed(self, calib: SweepCalib, world_frame: bool) -> None:
         """同步链路控制台微调的舵机回差/安装偏置与世界坐标模式。"""
-        self._sweep_calib = calib
-        self._world_frame = bool(world_frame)
+        with self._bg_lock:
+            self._sweep_calib = calib
+            self._world_frame = bool(world_frame)
 
     def _process_frame_bg(self, f):
         """在 ReaderThread 后台线程完成掩膜/杂波图抑制与电子站干扰合成，真正解除主线程阻塞。"""
@@ -1295,9 +1297,10 @@ class MainWindow(ConnectionController, ExportController,
             f = frame
         else:
             try:
+                calib_val, world_flag = self._get_calib_and_world()
                 f = pipeline.normalize(
                     frame, self.caps, threshold=self._thresh, cfar_mode=self._cfar_mode,
-                    calib=self._sweep_calib, world_frame=self._world_frame,
+                    calib=calib_val, world_frame=world_flag,
                 )
             except Exception as exc:
                 self._log_level("warn", f"数据解析异常（已跳过该帧）：{exc}")
