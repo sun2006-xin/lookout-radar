@@ -216,7 +216,7 @@ Lookout v2.0 采用严格递进的三层架构演进路线，确保所有协议�
 
 | 模块/工具 | 状态 | 真实落地能力 |
 |---|---|---|
-| `core/wire_encoders.py` + `tools/hardware_sim.py` | `[x]` 已落地 | 独立于 PyQt5 与主控 UI 进程之外，按公开 ICD 编码并通过真实 TCP / UDP / Serial 端口发送 `ti_mmwave`（TLV 1/2/7/1010/1020）、`ld2450`、`ld19`（CRC8 `0x4D`）、`mcu_servo` 与 `mcu_car`（`AA 55` + CRC16-Modbus）字节流；支持 `--replay` 分片回放、静态墙体杂波、舵机反向 `backlash`、小车运动推进及同端口下行 `SET GAIN/STC/FTC/RANGE/RATE/PAUSE` 控制命令响应 |
+| `core/wire_encoders.py` + `tools/hardware_sim.py` | `[x]` 已落地 | 独立于 PyQt5 与主控 UI 进程之外，按公开 ICD 编码并通过真实 TCP / UDP / Serial 端口发送 `ti_mmwave`（TLV 1/2/7/1010/1020）、`ld2450`、`ld19`（CRC8 `0x4D`）、`mcu_servo` 与 `mcu_car`（`AA 55` + CRC16-Modbus）字节流；支持 `--replay` 分片回放、静态墙体杂波、舵机反向 `backlash`、小车运动推进及同端口下行 `SET GAIN/STC/FTC/RANGE/RATE/PAUSED`（另支持独立命令 `PAUSE/RESUME`）控制命令响应 |
 | 复杂 ICD 补全与抓包夹具 | `[x]` 已落地 | `drivers/ti_mmwave.py` 补全 TLV 1 / 2 / 7 / 1010（28B & 112B）/ 1011 / 1012 / 1020 与 `_pending` 排队及双向 `set_control()`；`drivers/ld2450.py` 支持 `single/multi` 双向指令；`core/custom_proto.py` 扩充至 **11 套预设**（新增 `json_radar_stream`、`polar_bin_radar`、`mcu_servo`、`mcu_car` 与 `tx_templates`）；`tests/fixtures/` 新增 `ti_tlv_1020_sample.bin`（已纳入 `manifest.json` 6 份回归与 `require_scan`/`require_3d` 强断言）及 `mcu_servo_backlash_sample.bin` |
 | `core/calibration.py` 舵机与载体标定 | `[x]` 已落地 | 新增 `SweepCalib`（正/反扫掠回差 + 安装偏移）、`CarrierPose`（车体位姿与自速）、`compensate_ego_doppler()` 与 `apply_sweep_and_pose()`，在 `pipeline.normalize()` 与 `RadarEngineRuntime` 全链路生效 |
 | `ui/linkconsole.py` 链路与 MCU 控制台 | `[x]` 已落地 | 右侧停靠 `LinkConsoleWidget`：集成外部 `hardware_sim.py` 启停、实时链路遥测（FPS / Rx / Good-Bad）、当前帧 `meta` 语义树、TX 快捷/自定义下行控制与 `SweepCalib` / `world_frame` 实时开关 |
@@ -226,7 +226,7 @@ Lookout v2.0 采用严格递进的三层架构演进路线，确保所有协议�
 | 模块/工具 | 状态 | 真实落地能力 |
 |---|---|---|
 | `ui/bscope.py` & `ui/ascope.py` 工程显控 | `[x]` 已落地 | 新增工程级 `BScopeWidget`（方位 `-180°..+180°` / 扇区 × 斜距近下远上栅格、纯目标流切换纯航迹叠加、悬停游标）；升级 `AScopeWidget` 支持线性 / `-60~0 dBFS` 对数刻度右键切换、`cfar_envelope` 动态门限包络叠加与距离门游标读数 |
-| `core/pipeline.py` & `ui/ppi.py` 物理调理与余晖 | `[x]` 已落地 | 新增 `apply_video_conditioning()`（物理 `gain`/`stc`/`ftc` 视频调理，通过 `meta["hw_conditioned"]` 与硬件调理严格互斥防双倍衰减）；`PPIWidget` 支持物理时间常数余晖 `set_persistence_seconds()`、`true`/`relative` 双模式尾迹 `set_trail_mode()`、防区自动起批 `set_auto_acquire_zones()` 与载体位姿轨迹 `set_carrier_state()` |
+| `core/pipeline.py` & `ui/ppi.py` 物理调理与余晖 | `[x]` 已落地 | 新增 `apply_video_conditioning()`（物理 `gain`/`stc`/`ftc` 视频调理，`pipeline.py` 用 `frame.meta["_video_conditioned"]` 防重入调理，且硬件接管由 `MainWindow._hw_video_active` 控制向 `normalize()` 透传 `(1.0, 0.0, 0.0)` 防双倍衰减）；`PPIWidget` 支持物理时间常数余晖 `set_persistence_seconds()`、`true`/`relative` 双模式尾迹 `set_trail_mode()`、防区自动起批 `set_auto_acquire_zones()` 与载体位姿轨迹 `set_carrier_state()` |
 | `tools/eval_sil.py` 真端口 SIL OSPA 闭环 | `[x]` 已落地 | 打通 `HardwareSimServer <-> TCP Socket <-> RadarEngineRuntime` 全链路考核（`c=10 m`）：实测 `ti_mmwave` 稳态 OSPA `0.001 m`、`ld2450` 稳态 OSPA `0.001 m`、`mcu_servo`（`backlash=6°`）开启 `SweepCalib` 后稳态 OSPA 由 `5.220 m` 降至 `0.401 m`（3 航迹收敛并抑制静态墙体杂波）、`mcu_car`（`1 m/s`）稳态 OSPA `0.203 m` |
 
 ### Stage 3（M3）跨行业解冻「三件套」硬性准入门禁

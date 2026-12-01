@@ -13,6 +13,7 @@
 | 文件 | 具体职责 | 改动注意 |
 |---|---|---|
 | `main.py` | 程序入口：日志初始化、全局异常兜底、`--selftest` 分支、设置应用 Logo 图标、创建 MainWindow、套用上次主题 | `--selftest` **不创建窗口**，靠退出码表达成败；自检逻辑已抽到 `core/selftest.py` |
+| `radarscope/paths.py` | 包根路径解析：开发/打包两套数据目录解析 | `data_dir()`；打包版落到 `%LOCALAPPDATA%\Lookout\data` |
 | `requirements.txt` | 运行时依赖（PyQt5 / numpy / pyserial / bleak） | 新依赖必须确认能进 PyInstaller 包体 |
 | `README.md` | 项目门面：Logo、动图、特性表、快速开始、设备表、转发协议、插件、文档索引 | 已知限制与路线图要跟代码同步 |
 | `LICENSE` | 纯 MIT 文本 | 别再夹第三方说明，否则 GitHub 识别成 "Other" |
@@ -56,11 +57,12 @@
 
 | 文件 | 具体职责 | 关键入口 / 改动注意 |
 |---|---|---|
+| `__init__.py` | `radarscope.core` 包初始化标记 | 保持轻量，避免在此引入 PyQt5 或重型模块 |
 | `model.py` | 三个数据契约：`Target`（x/y/vx/vy/snr/tid/views/threat）、`RadarFrame`（timestamp/scan/az_axis/r_axis/meta）、`Capabilities`（设备能力声明） | **极稳，改要慎重**。全部 `@dataclass(slots=True)`；换设备不改界面靠的就是它。改前读 ARCHITECTURE 第二节 + 写 ADR |
 | `driver.py` | 驱动基类 `RadarDriver` + `@register` 注册表 + 可选下行控制钩子 | `resolve_capabilities()` 用 `dataclasses.replace` **一次性合并** `source/form/vendor` 类属性（A2，别再手工补）；`set_control()` 基类返回 False 表示"不支持"是正当答案 |
 | `transport.py` | `serial:// / tcp:// / udp:// / ble:// / file://` 端点解析与实际读写 | `open_transport()`、`endpoint_of()`、`TransportError`；BLE 需 bleak（异步→同步桥，见 ROADMAP A3） |
 | `codec.py` | 声明式切帧：`FrameSpec` + `StreamDecoder` 处理粘包、半包、数据区假帧头 | 长度字段偏移 = `len(header)`；`_total_of()` 返回 `0` 表示"等数据"、`-1` 才是非法 |
-| `pipeline.py` | 物理级视频调理 `apply_video_conditioning()`（`gain`/`stc`/`ftc`）、CA/GO/OS-CFAR 检测（输出 2D `cfar_envelope`）、目标反投影、`synthesize_scan`、`ClutterMap`、`LandMask` 与 `normalize()` | 硬件已自行调理帧（`meta["hw_conditioned"]`）跳过软件二道 STC/FTC；`cfar_mode="auto"` 默认 `guard=3, train=6` |
+| `pipeline.py` | 物理级视频调理 `apply_video_conditioning()`（`gain`/`stc`/`ftc`）、CA/GO/OS-CFAR 检测（输出 2D `cfar_envelope`）、目标反投影、`synthesize_scan`、`ClutterMap`、`LandMask` 与 `normalize()` | 用 `frame.meta["_video_conditioned"]` 防重入调理；硬件接管由 `MainWindow._hw_video_active` 控制向 `normalize()` 透传 `(1.0, 0.0, 0.0)` 防双倍衰减；`cfar_mode="auto"` 默认 `guard=3, train=6` |
 | `tracker.py` | GNN 匈牙利全局匹配 + 马氏距离门限 + M/N 起批确认 + 3D Kalman / CT-IMM 机动滤波 | 保留 `alpha_beta` 模式；输出 3D `vz` 与 2×2 误差协方差 (`cov_x`/`cov_y`/`cov_xy`) |
 | `fusion.py` | 多站空间对齐、扇区拼接、盲区计算与点级/航迹级加权融合 | `_close_gaps()` 3×3 最大值闭运算补散射洞；`fusion_mode="point" \| "track"` |
 | `geometry.py` | 方位线、加权/普通最小二乘交会（融合与标定共用） | 共址与平行射线要拒绝交会 |
@@ -75,7 +77,6 @@
 | `aisfeed.py` | UDP 监听线程（默认 10110）+ 目标表 + 6 分钟过期 | `feed_line()` 在 `running=False` 后直接返回（R4）；`snapshot(ref_lat, ref_lon)` 换成本地米制坐标 |
 | `maptiles.py` | Web Mercator 换算、瓦片下载、离线 `.mbtiles` 读取与磁盘缓存 | `zoom_for_range()` **从 z=18 往下找**第一个装得下的；`prune(200MB)` 清最旧；UA 与归属见 `PROVIDERS` |
 | `selftest.py` | `run_core_checks()`：跑真实驱动 + 算法，返回 `(ok, 摘要)` | 三个入口共用：`main.py --selftest`、帮助菜单、`tools/check.py` |
-| `paths.py` | 开发/打包两套数据目录解析（位于包根 `radarscope/paths.py`） | `data_dir()`；打包版落到 `%LOCALAPPDATA%\Lookout\data` |
 | `i18n.py` | 轻量中英文双语字典与 `tr(key)` 运行时语言切换（ROADMAP D3） | 零外部 Qt Linguist `.qm` 依赖 |
 | `report.py` | 会话汇总报表导出：自包含含 SVG 航迹散点图的 HTML 与 CSV 汇总（ROADMAP D2） | 零 ReportLab/WeasyPrint 重量级依赖 |
 | `sim_targets.py` | 模拟电子站引擎：`ElectronicStation` 动态/行业场景 + 多战场电子对抗（空/海/城/车态势、SSJ/SOJ、压制/DRFM/RGPO/VGPO/箔条/ISRJ + ECCM 捷变/SLC 副瓣对消） | `set_scenario()`、`set_ew_environment()`、`inject()`、`merge_into_frame()`、`compute_ew_metrics()` |
@@ -96,7 +97,7 @@
 | 文件 | source | form | 具体职责 |
 |---|---|---|---|
 | `__init__.py` | — | — | 导入即注册所有驱动，**加驱动只需加一行 import** |
-| `simulator.py` | sim | sector | 合成雷达：旋转/凝视双模式、底噪、静止杂波；唯一实现 `set_control()`（gain/STC/FTC）的驱动 |
+| `simulator.py` | sim | sector | 合成雷达：旋转/凝视双模式、底噪、静止杂波；最早提供虚拟层 `set_control()`（gain/STC/FTC）的合成驱动 |
 | `sim_aesa.py` | sim | rd | 相控阵/脉冲多普勒：9 目标 + RD 图 + IFF + 威胁分级 |
 | `twins.py` | sim | omni/sector/rd | 真实雷达物理参数数字孪生驱动（AWR1843 77G / LD2450 24G / Furuno X波段 / Ouster OS1-64 / 机载 AESA） |
 | `multi.py` | sim / fusion | fusion | 多站融合：6×60° 全向演示 + 真实组网入口 |
