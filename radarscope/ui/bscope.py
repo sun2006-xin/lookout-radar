@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
@@ -38,7 +40,7 @@ class BScopeWidget(QWidget):
         self.reset()
 
     def set_range(self, rmax: float) -> None:
-        self._caps.range_max = max(0.5, float(rmax))
+        self._caps = replace(self._caps, range_max=max(0.5, float(rmax)))
         self.update()
 
     def set_palette(self, name: str) -> None:
@@ -156,8 +158,9 @@ class BScopeWidget(QWidget):
         # 1. 强度栅格图（横轴方位左→右，纵轴斜距下 r_min → 上 r_max）
         if scan_sorted is not None and scan_sorted.size > 0:
             n_az, n_rng = scan_sorted.shape
+            clean_scan = np.where(np.isfinite(scan_sorted), scan_sorted, 0.0)
             arr = np.ascontiguousarray(
-                (np.clip(scan_sorted.T[::-1, :], 0.0, 1.0) * 255.0).astype(np.uint8)
+                (np.clip(clean_scan.T[::-1, :], 0.0, 1.0) * 255.0).astype(np.uint8)
             )
             img = QImage(arr.data, n_az, n_rng, n_az, QImage.Format_Indexed8)
             img.setColorTable(self._ctable)

@@ -191,14 +191,14 @@ class CarrierPose:
     @classmethod
     def from_dict(cls, d: dict) -> "CarrierPose":
         """从协议字典（兼容 ts 秒或 mcu_car 的 ts_ms 毫秒）构造 CarrierPose。"""
-        ts = float(d["ts"]) if "ts" in d else float(d.get("ts_ms", 0.0)) * 1e-3
+        ts = float(d["ts"]) if d.get("ts") is not None else float(d.get("ts_ms") or 0.0) * 1e-3
         return cls(
             ts=ts,
-            x=float(d.get("x", 0.0)),
-            y=float(d.get("y", 0.0)),
-            yaw_deg=float(d.get("yaw_deg", 0.0)),
-            vx=float(d.get("vx", 0.0)),
-            vy=float(d.get("vy", 0.0)),
+            x=float(d.get("x") or 0.0),
+            y=float(d.get("y") or 0.0),
+            yaw_deg=float(d.get("yaw_deg") or 0.0),
+            vx=float(d.get("vx") or 0.0),
+            vy=float(d.get("vy") or 0.0),
         )
 
 

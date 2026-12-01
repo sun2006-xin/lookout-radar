@@ -3137,36 +3137,44 @@ def test_ti_tlv1020_and_bidirectional_control() -> None:
         port = srv.getsockname()[1]
         rx_buf = bytearray()
         done = threading.Event()
+        received = threading.Event()
 
         def _worker():
             srv.settimeout(3.0)
-            while not done.is_set() and len(rx_buf) < expected_min_bytes:
-                try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    break
-                with conn:
-                    conn.settimeout(0.2)
-                    dl = time.monotonic() + 1.5
-                    while time.monotonic() < dl and not done.is_set():
-                        try:
-                            d = conn.recv(1024)
-                        except socket.timeout:
-                            if len(rx_buf) >= expected_min_bytes:
+            try:
+                while not done.is_set() and len(rx_buf) < expected_min_bytes:
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        break
+                    with conn:
+                        conn.settimeout(0.2)
+                        dl = time.monotonic() + 2.0
+                        while time.monotonic() < dl and not done.is_set():
+                            try:
+                                d = conn.recv(1024)
+                            except socket.timeout:
+                                if len(rx_buf) >= expected_min_bytes:
+                                    received.set()
+                                    break
+                                continue
+                            if not d:
+                                received.set()
                                 break
-                            continue
-                        if not d:
-                            break
-                        rx_buf.extend(d)
-                        if len(rx_buf) >= expected_min_bytes:
-                            break
-            srv.close()
+                            rx_buf.extend(d)
+                            if len(rx_buf) >= expected_min_bytes:
+                                received.set()
+                                break
+            finally:
+                if len(rx_buf) >= expected_min_bytes:
+                    received.set()
+                srv.close()
 
         th = threading.Thread(target=_worker, daemon=True)
         th.start()
-        return port, rx_buf, done, th
+        return port, rx_buf, done, received, th
 
-    port_ti, rx_ti, done_ti, th_ti = _run_tcp_rx_server(len(b"sensorStop\nSET GAIN 1.5\n"))
+    port_ti, rx_ti, done_ti, rx_done_ti, th_ti = _run_tcp_rx_server(len(b"sensorStop\nSET GAIN 1.5\n"))
     ti_ctl = TIMmWaveDriver()
     assert TIMmWaveDriver.supports_control is True
     ti_ctl.open(endpoint=f"tcp://127.0.0.1:{port_ti}")
@@ -3174,6 +3182,7 @@ def test_ti_tlv1020_and_bidirectional_control() -> None:
         assert ti_ctl.set_control(cmd="sensorStop") is True
         assert ti_ctl.set_control(gain=1.5) is True
         assert ti_ctl._last_cmd_status
+        assert rx_done_ti.wait(timeout=2.0), "TCP 服务端超时未收到 TI 下行命令"
     finally:
         done_ti.set()
         ti_ctl.close()
@@ -3234,11 +3243,12 @@ def test_ti_tlv1020_and_bidirectional_control() -> None:
         car_drv.close()
         assert len(car_frames) == 1 and abs(car_frames[0].meta["carrier_pose"]["x"] - 1.2) < 1e-4
 
-    port_car, rx_car, done_car, th_car = _run_tcp_rx_server(len(b"SET GAIN 2.0\n"))
+    port_car, rx_car, done_car, rx_done_car, th_car = _run_tcp_rx_server(len(b"SET GAIN 2.0\n"))
     car_ctl = drivers["mcu_car"]()
     car_ctl.open(endpoint=f"tcp://127.0.0.1:{port_car}")
     try:
         assert car_ctl.set_control(cmd="SET GAIN 2.0") is True
+        assert rx_done_car.wait(timeout=2.0), "TCP 服务端超时未收到 mcu_car 下行命令"
     finally:
         done_car.set()
         car_ctl.close()
@@ -3247,11 +3257,12 @@ def test_ti_tlv1020_and_bidirectional_control() -> None:
 
     # 7. LD2450Driver.set_control(mode="single") 发出合法 FD FC FB FA ... 04 03 02 01 指令帧
     assert LD2450Driver.supports_control is True
-    port_ld, rx_ld, done_ld, th_ld = _run_tcp_rx_server(14 + 12 + 12)
+    port_ld, rx_ld, done_ld, rx_done_ld, th_ld = _run_tcp_rx_server(14 + 12 + 12)
     ld_drv = LD2450Driver()
     ld_drv.open(endpoint=f"tcp://127.0.0.1:{port_ld}")
     try:
         assert ld_drv.set_control(mode="single") is True
+        assert rx_done_ld.wait(timeout=2.0), "TCP 服务端超时未收到 LD2450 下行命令"
     finally:
         done_ld.set()
         ld_drv.close()
@@ -4062,6 +4073,9 @@ def test_ppi_persistence_trails_and_stc() -> None:
         w._apply_caps(caps)
 
         # 5f. ppi2 同步：开启近距窗口后校验 trail_mode / persistence / carrier_state
+        w._update_carrier_pose_from_raw(
+            CarrierPose(ts=time.monotonic(), x=2.0, y=4.0, yaw_deg=25.0, vx=0.0, vy=1.0)
+        )
         w._set_trail_mode("relative")
         w._set_persistence_seconds(2.5)
         w._toggle_near(True)
@@ -4333,7 +4347,6 @@ def test_sil_external_hardware_closed_loop() -> None:
     with sim_order._lock:
         pkt_car = sim_order._encode_mcu_car_locked()
     idx_pose = pkt_car.find(b"\xaa\x55\x1b\x00\x02")
-    idx_polar = pkt_car.find(b"\xaa\x55")
     assert idx_pose == 0 and pkt_car.find(b"\xaa\x55", 2) > idx_pose, (
         f"mcu_car 必须先发 0x02 位姿包再发 0x01 极坐标包: idx_pose={idx_pose}"
     )
@@ -4382,6 +4395,239 @@ def test_sil_external_hardware_closed_loop() -> None:
     ok("Task 9: 全链路 SIL 闭环考核门禁（runtime 标定/位姿/调理 + ti_mmwave/mcu_servo/mcu_car OSPA 验证）")
 
 
+def test_final_hardening_m1_to_m6() -> None:
+    """M2/M4/M5/M6 及顺手打磨项回归测试。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
+    from PyQt5.QtWidgets import QApplication
+    from radarscope.core import pipeline
+    from radarscope.core.calibration import CarrierPose, compensate_ego_doppler
+    from radarscope.core.custom_proto import builtin_presets, parse_custom_binary
+    from radarscope.core.driver import _REGISTRY, RadarDriver, register
+    from radarscope.core.model import Capabilities, RadarFrame, Target
+    from radarscope.core.pipeline import ClutterMap
+    from radarscope.core.runtime import RadarEngineRuntime
+    from radarscope.core.tracker import Tracker
+    from radarscope.drivers.ld2450 import LD2450Driver
+    from radarscope.drivers.ti_mmwave import TIMmWaveDriver
+    from radarscope.ui.ascope import AScopeWidget
+    from radarscope.ui.bscope import BScopeWidget
+    from radarscope.ui.mainwindow import MainWindow
+    from tools.hardware_sim import HardwareSimServer
+
+    class _FailingWriteTransport:
+        def write(self, _data: bytes) -> int:
+            raise OSError("simulated write failure")
+
+        def close(self) -> None:
+            pass
+
+    # 1. [M2] 驱动写失败 / 断连 / 非法入参不得污染 control_state()
+    ti = TIMmWaveDriver()
+    assert ti.set_control(gain=2.5) is False
+    assert ti.control_state()["gain"] == 1.0
+    ti._tr = _FailingWriteTransport()
+    assert ti.set_control(gain=3.2, stc=0.4, ftc=0.2) is False
+    assert ti.control_state()["gain"] == 1.0 and ti.control_state()["stc"] == 0.0 and ti.control_state()["ftc"] == 0.0
+    assert ti.set_control(gain="not_a_number") is False
+    assert ti.set_control(gain=float("nan")) is False
+    assert ti.set_control(stc=float("inf")) is False
+    assert ti.set_control(cmd="纯中文无效指令") is False
+    assert ti.set_control(cfg_lines=["  ", "纯中文"]) is False
+    assert ti.control_state()["gain"] == 1.0
+
+    ld = LD2450Driver()
+    assert ld.set_control(mode="single") is False
+    assert ld.control_state()["mode"] == "multi"
+    ld._tr = _FailingWriteTransport()
+    assert ld.set_control(mode="single") is False
+    assert ld.control_state()["mode"] == "multi"
+    assert ld.set_control(cmd=b"") is False
+    assert ld.control_state()["mode"] == "multi"
+
+    # 2. [M4] ClutterMap 单向 360° 抑制、TTL 老化、容量上限 + Tracker.drop_track + 高速漏检保护
+    cm_uni = ClutterMap(alpha=0.2, gain=0.9, warmup=3)
+    cm_uni.enabled = True
+    wall_t = Target(x=3.0, y=4.0, snr=0.8)
+    kept_u: list[Target] = []
+    sup_u: list[tuple[float, float]] = []
+    for k in range(5):
+        kept_u, sup_u = cm_uni.suppress_static_targets([wall_t], timestamp=float(k) * 0.35, sweep_dir=1)
+    assert len(sup_u) == 1 and len(kept_u) == 0, f"单向扫描应抑制静态目标: kept={kept_u}, sup={sup_u}"
+
+    cm_cap = ClutterMap()
+    cm_cap.enabled = True
+    for i in range(320):
+        cm_cap.suppress_static_targets([Target(x=float(i) * 1.5, y=10.0, snr=0.8)], timestamp=1.0 + i * 0.01)
+    assert len(cm_cap._anchors) <= 256, f"_anchors 超出容量上限: {len(cm_cap._anchors)}"
+    # TTL 老化：时间推进 > 15s 后旧锚点应被清理
+    cm_cap.suppress_static_targets([Target(x=0.0, y=50.0, snr=0.8)], timestamp=25.0)
+    assert len(cm_cap._anchors) == 1, f"超过 TTL 的旧锚点未老化清理: {len(cm_cap._anchors)}"
+
+    # Tracker.drop_track & runtime._prune_static_tracks 不误删高速漏检目标
+    trk = Tracker()
+    trk.update([Target(x=1.0, y=2.0, vx=2.0, vy=0.0, snr=0.9)], dt=0.1)
+    assert len(trk.tracks) == 1
+    tid0 = trk.tracks[0].tid
+    assert trk.drop_track(tid0) is True and len(trk.tracks) == 0 and tid0 not in trk._states
+    assert trk.drop_track(tid0) is False
+
+    rt_prune = RadarEngineRuntime(driver_id="sim")
+    fast_tr = Target(x=5.4, y=5.0, vx=2.0, vy=0.0, tid=1, missed=0.25, snr=0.9)
+    slow_tr = Target(x=5.1, y=5.0, vx=0.05, vy=0.0, tid=2, missed=0.25, snr=0.9)
+    rt_prune.tracker.tracks = [fast_tr, slow_tr]
+    rt_prune.tracker._states = {1: rt_prune.tracker._make_internal(fast_tr), 2: rt_prune.tracker._make_internal(slow_tr)}
+    # fast_tr 回推位置 5.4 - 2.0*0.25 = 4.9 落在杂波中心 (5.0, 5.0) 附近，但 spd=2.0 >= 0.28 不得被误删
+    rt_prune._prune_static_tracks([(5.0, 5.0)])
+    remaining_ids = {t.tid for t in rt_prune.tracker.tracks}
+    assert 1 in remaining_ids and 2 not in remaining_ids, f"高速漏检目标被误删或静态航迹未清除: {remaining_ids}"
+
+    # 3. [M5] mcu_car 非零 yaw_deg 转弯车体系速度契约与 compensate_ego_doppler 联动
+    sim_turn = HardwareSimServer(protocol="mcu_car", car_speed=2.0, rate_hz=40.0)
+    with sim_turn._lock:
+        for _ in range(30):
+            sim_turn._advance_physics_locked(0.1)  # yaw_deg 约 36°
+        yaw_now = sim_turn._carrier_yaw_deg
+        assert 20.0 < yaw_now < 80.0
+        pkt = sim_turn._encode_mcu_car_locked()
+        wall_scatter = [s for s in sim_turn._body_scatterers_locked() if s[7]][0]
+    from radarscope.core.custom_proto import parse_mcu_polar_packet
+    from radarscope.core.driver import available_drivers
+    idx2 = pkt.find(b"\xaa\x55", 2)
+    assert idx2 > 0
+    _, pose_meta, ok_pose = parse_mcu_polar_packet(pkt[:idx2])
+    assert ok_pose and "carrier_pose" in pose_meta
+    pose_obj = CarrierPose.from_dict(pose_meta["carrier_pose"])
+    assert abs(pose_obj.vx) < 1e-3 and abs(pose_obj.vy - 2.0) < 1e-3, (
+        f"CarrierPose 必须写入车体系速度 (0, 2.0)，实际 ({pose_obj.vx}, {pose_obj.vy}) at yaw={yaw_now}"
+    )
+    # 同步验证 mcu_car 驱动流解帧产出的 carrier_pose 契约
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td_car:
+        car_bin = Path(td_car) / "turn_car.bin"
+        car_bin.write_bytes(pkt)
+        car_drv = available_drivers()["mcu_car"]()
+        car_drv.open(endpoint=f"file://{car_bin}?chunk=64&interval=0.0&loop=0")
+        try:
+            fr_pose = car_drv.read()
+        finally:
+            car_drv.close()
+        assert fr_pose is not None and "carrier_pose" in fr_pose.meta
+        drv_pose = CarrierPose.from_dict(fr_pose.meta["carrier_pose"])
+        assert abs(drv_pose.vx) < 1e-3 and abs(drv_pose.vy - 2.0) < 1e-3
+    wall_tgt = Target(x=wall_scatter[1], y=wall_scatter[2], vx=wall_scatter[4], vy=wall_scatter[5])
+    wvx, wvy = compensate_ego_doppler(wall_tgt, pose_obj)
+    assert abs(wvx) < 1e-3 and abs(wvy) < 1e-3, f"非零 yaw 转弯下静止墙体自速补偿应归零: {(wvx, wvy)}"
+
+    # 4. [M6] GUI 纯位姿帧、clutter_map 不覆写原生 3D/多普勒目标、切设备清理 carrier 状态
+    _app = QApplication.instance() or QApplication([])
+    mw = MainWindow()
+    try:
+        mw._world_frame = True
+        mw.clutter_map.enabled = True
+        pure_pose = RadarFrame(
+            timestamp=1.0,
+            scan=None,
+            targets=[],
+            meta={"carrier_pose": {"ts_ms": 1000, "x": 4.2, "y": -1.5, "yaw_deg": 30.0, "vx": 0.0, "vy": 1.0}},
+        )
+        assert mw._process_frame_bg(pure_pose) is None, "_process_frame_bg 收到纯位姿帧必须返回 None"
+        assert mw._carrier_pose is not None and abs(mw._carrier_pose.x - 4.2) < 1e-6
+        assert mw.clutter_map.frames == 0 and len(mw.tracker.tracks) == 0
+        pure_pose2 = RadarFrame(
+            timestamp=1.2,
+            scan=None,
+            targets=[],
+            meta={"carrier_pose": {"ts_ms": 1200, "x": 4.8, "y": -1.1, "yaw_deg": 35.0, "vx": 0.0, "vy": 1.0}},
+        )
+        mw._on_frame(pure_pose2)
+        assert mw._carrier_pose is not None and abs(mw._carrier_pose.x - 4.8) < 1e-6
+        assert mw.clutter_map.frames == 0 and len(mw.tracker.tracks) == 0
+
+        # 原生 3D/多普勒目标在 clutter_map 开启时不得被 detect_targets 覆写
+        caps_ti = Capabilities(
+            name="TI", has_scan=True, has_azimuth=True, has_targets=True,
+            has_velocity=True, has_elevation=True, range_min=0.2, range_max=20.0, az_fov=120.0,
+        )
+        mw._apply_caps(caps_ti)
+        assert mw._carrier_pose is None and len(mw._carrier_trail) == 0, "_apply_caps 应清空载体位姿与轨迹"
+        mw.clutter_map.enabled = True
+        native_tgt = Target(x=1.5, y=4.0, z=1.25, vx=0.8, vy=-0.5, snr=0.95, tid=77, cls="drone")
+        for k in range(mw.clutter_map.warmup + 2):
+            f_native = RadarFrame(
+                timestamp=2.0 + k * 0.1,
+                scan=np.full((16, 20), 0.1, dtype=np.float32),
+                az_axis=np.radians(np.linspace(-60.0, 60.0, 16)).astype(np.float32),
+                r_axis=np.linspace(0.2, 20.0, 20, dtype=np.float32),
+                targets=[native_tgt],
+            )
+            out_native = mw._process_frame_bg(f_native)
+            assert out_native is not None
+            assert len(out_native.targets) == 1 and abs(out_native.targets[0].z - 1.25) < 1e-6
+            assert abs(out_native.targets[0].vx - 0.8) < 1e-6 and out_native.targets[0].cls == "drone"
+
+        mw._carrier_pose = CarrierPose(x=1.0, y=2.0, yaw_deg=15.0)
+        mw._carrier_trail = [(1.0, 2.0)]
+        mw._disconnect("test")
+        assert mw._carrier_pose is None and len(mw._carrier_trail) == 0, "_disconnect 应清空载体位姿与轨迹"
+
+        # 5. 顺手打磨：runtime 不覆写用户自定义门限；BScope.set_range 不原地修改共享 caps；AScope 清理残留 _r
+        class _CustomBeamStub(RadarDriver):
+            id = "_custom_beam_stub"
+            label = "Custom Beam Stub"
+            def capabilities(self) -> Capabilities:
+                return Capabilities(name="Beam", has_scan=True, has_azimuth=True, has_targets=True, range_max=20.0)
+            def open(self, **kwargs) -> None:
+                pass
+            def read(self) -> RadarFrame | None:
+                return RadarFrame(
+                    timestamp=1.0,
+                    targets=[Target(x=0.0, y=3.0, snr=0.9)],
+                    meta={"mcu_az_deg": 0.0, "sweep_dir": 1},
+                )
+            def close(self) -> None:
+                pass
+
+        register(_CustomBeamStub)
+        try:
+            rt_cfg = RadarEngineRuntime(driver_id="_custom_beam_stub")
+            rt_cfg.tracker.configure(gate_m=4.2, sigma_az_rad=0.12)
+            rt_cfg.open()
+            rt_cfg.step()
+            assert abs(rt_cfg.tracker.gate_m - 4.2) < 1e-6 and abs(rt_cfg.tracker.sigma_az_rad - 0.12) < 1e-6
+            rt_cfg.close()
+        finally:
+            _REGISTRY.pop("_custom_beam_stub", None)
+
+        shared_caps = Capabilities(name="Shared", range_max=50.0)
+        bs = BScopeWidget()
+        bs.set_capabilities(shared_caps)
+        bs.set_range(12.0)
+        assert shared_caps.range_max == 50.0, "BScope.set_range 不得原地修改共享 Capabilities"
+        bs.resize(200, 140)
+        bs.push_frame(RadarFrame(
+            scan=np.array([[np.nan, np.inf, 0.5], [0.2, -np.inf, 0.8]], dtype=np.float32),
+            az_axis=np.radians(np.array([-10.0, 10.0], dtype=np.float32)),
+            r_axis=np.array([1.0, 5.0, 10.0], dtype=np.float32),
+        ))
+        assert not bs.grab().isNull()
+
+        asc = AScopeWidget()
+        asc.push_frame(RadarFrame(
+            scan=np.ones((4, 8), dtype=np.float32),
+            r_axis=np.linspace(0.5, 10.0, 8, dtype=np.float32),
+        ))
+        assert asc._r is not None
+        asc.push_frame(RadarFrame(scan=None, r_axis=None))
+        assert asc._r is None, "r_axis 为 None 时应清理残留 self._r"
+
+        assert CarrierPose.from_dict({"ts_ms": None, "x": None, "y": 1.0}).x == 0.0
+    finally:
+        mw.close()
+        mw.deleteLater()
+    ok("M2/M4/M5/M6 及顺手打磨项回归")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -4412,7 +4658,8 @@ def main() -> int:
                test_link_console_widget,
                test_bscope_and_engineering_ascope,
                test_ppi_persistence_trails_and_stc,
-               test_sil_external_hardware_closed_loop):
+               test_sil_external_hardware_closed_loop,
+               test_final_hardening_m1_to_m6):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

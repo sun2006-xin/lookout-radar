@@ -319,13 +319,16 @@ class TIMmWaveDriver(RadarDriver):
     ) -> bool:
         """向 TI mmWave CLI 口或当前通道下发 .cfg 指令或 SET GAIN/STC/FTC/RANGE/RATE。"""
         lines: list[str] = []
-        if cmd is not None and str(cmd).strip():
-            lines.append(str(cmd).strip())
-        if cfg_lines:
-            for ln in cfg_lines:
-                s = str(ln).strip()
-                if s:
-                    lines.append(s)
+        for raw_ln in ([cmd] if cmd is not None else []) + list(cfg_lines or []):
+            s = str(raw_ln).strip()
+            if not s:
+                continue
+            try:
+                s.encode("ascii")
+            except UnicodeEncodeError:
+                self._last_cmd_status = "invalid_ascii"
+                return False
+            lines.append(s)
         key_map = {
             "gain": "GAIN",
             "stc": "STC",
@@ -336,6 +339,7 @@ class TIMmWaveDriver(RadarDriver):
             "rate_hz": "RATE",
             "paused": "PAUSED",
         }
+        pending_ctl: dict[str, float] = {}
         for key, val in params.items():
             kl = key.lower()
             tag = key_map.get(kl)
@@ -344,16 +348,27 @@ class TIMmWaveDriver(RadarDriver):
             if kl == "paused":
                 val_str = "1" if val else "0"
             else:
-                val_str = f"{float(val):g}"
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError):
+                    self._last_cmd_status = f"invalid_param:{key}"
+                    return False
+                if not math.isfinite(fval):
+                    self._last_cmd_status = f"invalid_param:{key}"
+                    return False
+                val_str = f"{fval:g}"
                 if kl in self._ctl:
-                    self._ctl[kl] = float(val)
+                    pending_ctl[kl] = fval
             lines.append(f"SET {tag} {val_str}")
 
         if not lines:
             self._last_cmd_status = "empty"
             return False
 
-        payload = ("\n".join(lines) + "\n").encode("ascii", errors="ignore")
+        payload = ("\n".join(lines) + "\n").encode("ascii")
+        if not payload.strip(b"\r\n\t "):
+            self._last_cmd_status = "empty"
+            return False
         if cli_endpoint:
             tr = None
             try:
@@ -368,6 +383,7 @@ class TIMmWaveDriver(RadarDriver):
                         tr.close()
                     except Exception:
                         pass
+            self._ctl.update(pending_ctl)
             self._last_cmd_status = f"ok:{lines[-1]}"
             return True
 
@@ -379,6 +395,7 @@ class TIMmWaveDriver(RadarDriver):
         except Exception as exc:
             self._last_cmd_status = f"error:{exc}"
             return False
+        self._ctl.update(pending_ctl)
         self._last_cmd_status = f"ok:{lines[-1]}"
         return True
 

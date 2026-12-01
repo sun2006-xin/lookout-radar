@@ -1318,6 +1318,7 @@ class MainWindow(ConnectionController, ExportController,
         self.alarm.reset()
         self.clutter_map.reset()
         self.land_mask.reset()
+        self._clear_carrier_state()
         self._locked_id = -1
         self.status_left.setText(f"{caps.name} ｜ {caps.summary()} ｜ {caps.notes}")
 
@@ -1437,7 +1438,8 @@ class MainWindow(ConnectionController, ExportController,
                 try:
                     st = drv.control_state() or {}
                     st_txt = str(st.get("last_cmd_status", "") or "")
-                except Exception:
+                except Exception as exc:
+                    LOG.debug("读取控制状态失败：%s", exc)
                     st_txt = ""
             with self._bg_lock:
                 self._hw_video_active = bool(drv_ok)
@@ -1520,8 +1522,112 @@ class MainWindow(ConnectionController, ExportController,
             from dataclasses import replace
             frame.targets = [replace(t, x=t.x + ox, y=t.y + oy) for t in frame.targets]
 
+    def _clear_carrier_state(self) -> None:
+        """清空移动载体位姿与历史轨迹，避免断开/切换设备残留。"""
+        with self._bg_lock:
+            self._carrier_pose = None
+            self._carrier_trail.clear()
+            wf_now = bool(self._world_frame)
+        trail = [] if wf_now else None
+        self.ppi.set_carrier_state(None, wf_now, trail_xy=trail)
+        if self.dock_near.isVisible():
+            self.ppi2.set_carrier_state(None, wf_now, trail_xy=trail)
+
+    def _update_carrier_pose_from_raw(self, raw_pose) -> CarrierPose | None:
+        """线程安全地解析并缓存载体位姿及世界系轨迹。"""
+        if raw_pose is None:
+            return None
+        pose_obj = (
+            raw_pose
+            if isinstance(raw_pose, CarrierPose)
+            else (CarrierPose.from_dict(raw_pose) if isinstance(raw_pose, dict) else None)
+        )
+        if pose_obj is None:
+            return None
+        with self._bg_lock:
+            self._carrier_pose = pose_obj
+            if self._world_frame:
+                px, py = float(pose_obj.x), float(pose_obj.y)
+                if not self._carrier_trail or hypot(
+                    px - self._carrier_trail[-1][0], py - self._carrier_trail[-1][1]
+                ) > 1e-3:
+                    self._carrier_trail.append((px, py))
+                    if len(self._carrier_trail) > 300:
+                        self._carrier_trail = self._carrier_trail[-300:]
+        return pose_obj
+
+    def _apply_clutter_filter(
+        self,
+        f,
+        now: float,
+        thresh_val: float,
+        cfar_val: str,
+        calib_val: SweepCalib | None,
+        pose_val: CarrierPose | None,
+        world_flag: bool,
+    ):
+        """对齐无头引擎的杂波抑制契约：极坐标单波束走质心抑制，仅纯扫描帧重检 CFAR，绝不覆写原生目标。"""
+        if not self.clutter_map.enabled:
+            return f
+        meta = f.meta if isinstance(f.meta, dict) else {}
+        is_beam_spoke = "mcu_az_deg" in meta or "_beam_az_rad" in meta
+        had_native = bool(meta.get("_native_targets", f.has_targets))
+        if is_beam_spoke and f.has_targets:
+            if f.has_scan:
+                f = self.clutter_map.apply(f)
+            f.targets, suppressed = self.clutter_map.suppress_static_targets(
+                f.targets,
+                now,
+                sweep_dir=meta.get("sweep_dir"),
+                min_snr=min(thresh_val, 0.22),
+            )
+            active_suppressed = suppressed or self.clutter_map.suppressed_centers()
+            if active_suppressed:
+                meta["_suppressed_centers"] = active_suppressed
+                f.meta = meta
+        elif f.has_scan and not had_native:
+            f = self.clutter_map.apply(f)
+            if self.clutter_map.frames >= self.clutter_map.warmup:
+                f.targets = pipeline.detect_targets(
+                    f, threshold=thresh_val,
+                    max_targets=max(8, self.caps.max_targets or 8),
+                    cfar_mode=cfar_val,
+                )
+                self._translate_redetected_targets(f, calib_val, pose_val, world_flag)
+        elif f.has_scan:
+            f = self.clutter_map.apply(f)
+        return f
+
+    def _prune_static_tracks(self, suppressed_centers: list[tuple[float, float]]) -> None:
+        """清理被质心杂波图抑制的静止航迹，高速目标漏检时受速度守卫保护。"""
+        to_drop: list[int] = []
+        for tr in self.tracker.tracks:
+            spd = hypot(tr.vx, tr.vy)
+            for sx, sy in suppressed_centers:
+                if hypot(tr.x - sx, tr.y - sy) < 0.70 and spd < 0.28:
+                    to_drop.append(tr.tid)
+                    break
+                if (
+                    tr.missed > 0.1
+                    and (spd < 0.28 or (tr.missed > 0.55 and spd < 0.80))
+                    and hypot(
+                        tr.x - tr.vx * min(tr.missed, 2.0) - sx,
+                        tr.y - tr.vy * min(tr.missed, 2.0) - sy,
+                    ) < 0.70
+                ):
+                    to_drop.append(tr.tid)
+                    break
+        for tid in to_drop:
+            self.tracker.drop_track(tid)
+
     def _process_frame_bg(self, f):
         """在 ReaderThread 后台线程完成物理调理/掩膜/杂波图抑制与电子站干扰合成，真正解除主线程阻塞。"""
+        meta = f.meta if isinstance(f.meta, dict) else {}
+        raw_pose = meta.get("carrier_pose")
+        if raw_pose is not None and not f.has_scan and not f.has_targets:
+            self._update_carrier_pose_from_raw(raw_pose)
+            return None
+
         now = f.timestamp or time.monotonic()
         dt = (now - getattr(self, "_bg_last_ts", 0.0)) if getattr(self, "_bg_last_ts", 0.0) else 0.1
         self._bg_last_ts = now
@@ -1539,6 +1645,7 @@ class MainWindow(ConnectionController, ExportController,
         if f.meta is None:
             f.meta = {}
         if not f.meta.get("_normalized"):
+            f.meta.setdefault("_native_targets", bool(f.has_targets))
             f = pipeline.normalize(
                 f,
                 self.caps,
@@ -1556,15 +1663,7 @@ class MainWindow(ConnectionController, ExportController,
         with self._bg_lock:
             if self.land_mask.enabled and f.has_scan:
                 f = self.land_mask.apply(f)
-            if self.clutter_map.enabled and f.has_scan:
-                f = self.clutter_map.apply(f)
-                if self.clutter_map.frames >= self.clutter_map.warmup:
-                    f.targets = pipeline.detect_targets(
-                        f, threshold=thresh_val,
-                        max_targets=max(8, self.caps.max_targets or 8),
-                        cfar_mode=cfar_val,
-                    )
-                    self._translate_redetected_targets(f, calib_val, pose_val, world_flag)
+            f = self._apply_clutter_filter(f, now, thresh_val, cfar_val, calib_val, pose_val, world_flag)
             if self.sim_station.active():
                 f = self.sim_station.merge_into_frame(
                     f, self.caps, dt, threshold=thresh_val, cfar_mode=cfar_val
@@ -1575,13 +1674,29 @@ class MainWindow(ConnectionController, ExportController,
     def _on_frame(self, frame) -> None:
         if self._paused:
             return                       # 暂停时画面冻住，方便截图或细看
+        raw_meta = frame.meta if isinstance(frame.meta, dict) else {}
+        raw_pose0 = raw_meta.get("carrier_pose")
+        if raw_pose0 is not None and not frame.has_scan and not frame.has_targets:
+            self._update_carrier_pose_from_raw(raw_pose0)
+            with self._bg_lock:
+                wf_now = bool(self._world_frame)
+                pose_now = self._carrier_pose
+                trail_now = list(self._carrier_trail) if wf_now else None
+            self.ppi.set_carrier_state(pose_now, wf_now, trail_xy=trail_now)
+            if self.dock_near.isVisible():
+                self.ppi2.set_carrier_state(pose_now, wf_now, trail_xy=trail_now)
+            return
+
         calib_val, pose_val, world_flag = self._get_calib_pose_and_world()
         thresh_val = self._get_thresh()
         cfar_val = self._get_cfar_mode()
-        if frame.meta.get("_normalized"):
+        if raw_meta.get("_normalized"):
             f = frame
         else:
             try:
+                if frame.meta is None:
+                    frame.meta = {}
+                frame.meta.setdefault("_native_targets", bool(frame.has_targets))
                 g, s, ftc = self._get_sw_video_control()
                 f = pipeline.normalize(
                     frame, self.caps, threshold=thresh_val, cfar_mode=cfar_val,
@@ -1619,15 +1734,7 @@ class MainWindow(ConnectionController, ExportController,
                 f = self.land_mask.apply(f)
 
         if not f.meta.get("_bg_processed"):
-            if self.clutter_map.enabled and f.has_scan:
-                f = self.clutter_map.apply(f)
-                if self.clutter_map.frames >= self.clutter_map.warmup:
-                    f.targets = pipeline.detect_targets(
-                        f, threshold=thresh_val,
-                        max_targets=max(8, self.caps.max_targets or 8),
-                        cfar_mode=cfar_val,
-                    )
-                    self._translate_redetected_targets(f, calib_val, pose_val, world_flag)
+            f = self._apply_clutter_filter(f, now, thresh_val, cfar_val, calib_val, pose_val, world_flag)
 
             if self.sim_station.active():
                 f = self.sim_station.merge_into_frame(
@@ -1640,6 +1747,10 @@ class MainWindow(ConnectionController, ExportController,
             self.table.set_period(float(period))
 
         tracks = self.tracker.update(f.targets, dt, -1)
+        suppressed_centers = f.meta.get("_suppressed_centers") if isinstance(f.meta, dict) else None
+        if suppressed_centers:
+            self._prune_static_tracks(suppressed_centers)
+            tracks = list(self.tracker.tracks)
 
         # ---- 锁定 ----
         if self.btn_lock.isChecked() and self._locked_id < 0:
@@ -1667,22 +1778,7 @@ class MainWindow(ConnectionController, ExportController,
         # ---- 同步载体位姿与坐标稳态到 PPI ----
         raw_pose = f.meta.get("carrier_pose") if isinstance(f.meta, dict) else None
         if raw_pose is not None:
-            pose_obj = (
-                raw_pose
-                if isinstance(raw_pose, CarrierPose)
-                else (CarrierPose.from_dict(raw_pose) if isinstance(raw_pose, dict) else None)
-            )
-            if pose_obj is not None:
-                with self._bg_lock:
-                    self._carrier_pose = pose_obj
-                    if self._world_frame:
-                        px, py = float(pose_obj.x), float(pose_obj.y)
-                        if not self._carrier_trail or hypot(
-                            px - self._carrier_trail[-1][0], py - self._carrier_trail[-1][1]
-                        ) > 1e-3:
-                            self._carrier_trail.append((px, py))
-                            if len(self._carrier_trail) > 300:
-                                self._carrier_trail = self._carrier_trail[-300:]
+            self._update_carrier_pose_from_raw(raw_pose)
 
         with self._bg_lock:
             wf_now = bool(self._world_frame)

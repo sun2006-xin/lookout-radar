@@ -93,25 +93,25 @@ class RadarEngineRuntime:
         return self.caps
 
     def _prune_static_tracks(self, suppressed_centers: list[tuple[float, float]]) -> None:
-        alive: list[Target] = []
+        to_drop: list[int] = []
         for tr in self.tracker.tracks:
             spd = hypot(tr.vx, tr.vy)
-            drop = False
             for sx, sy in suppressed_centers:
                 if hypot(tr.x - sx, tr.y - sy) < 0.70 and spd < 0.28:
-                    drop = True
+                    to_drop.append(tr.tid)
                     break
-                if tr.missed > 0.1 and hypot(
-                    tr.x - tr.vx * min(tr.missed, 2.0) - sx,
-                    tr.y - tr.vy * min(tr.missed, 2.0) - sy,
-                ) < 0.70:
-                    drop = True
+                if (
+                    tr.missed > 0.1
+                    and (spd < 0.28 or (tr.missed > 0.55 and spd < 0.80))
+                    and hypot(
+                        tr.x - tr.vx * min(tr.missed, 2.0) - sx,
+                        tr.y - tr.vy * min(tr.missed, 2.0) - sy,
+                    ) < 0.70
+                ):
+                    to_drop.append(tr.tid)
                     break
-            if drop:
-                self.tracker._states.pop(tr.tid, None)
-            else:
-                alive.append(tr)
-        self.tracker.tracks = alive
+        for tid in to_drop:
+            self.tracker.drop_track(tid)
 
     def step(self) -> RadarFrame | None:
         """执行单步同步采集与处理；返回处理后的帧，无数据时返回 None。"""
@@ -147,7 +147,8 @@ class RadarEngineRuntime:
         suppressed_centers: list[tuple[float, float]] = []
         is_beam_spoke = "mcu_az_deg" in meta or "_beam_az_rad" in (f.meta or {})
         if is_beam_spoke and not self._beam_tracker_tuned:
-            self.tracker.configure(gate_m=0.8, sigma_az_rad=0.06)
+            if abs(self.tracker.gate_m - 1.5) < 1e-6 and abs(self.tracker.sigma_az_rad - 0.035) < 1e-6:
+                self.tracker.configure(gate_m=0.8, sigma_az_rad=0.06)
             self._beam_tracker_tuned = True
         if self.clutter_map.enabled:
             if is_beam_spoke and f.has_targets:
@@ -169,8 +170,11 @@ class RadarEngineRuntime:
                     )
 
         tracks = self.tracker.update(f.targets, dt)
-        if suppressed_centers:
-            self._prune_static_tracks(suppressed_centers)
+        active_suppressed = suppressed_centers or (
+            self.clutter_map.suppressed_centers() if self.clutter_map.enabled and is_beam_spoke else []
+        )
+        if active_suppressed:
+            self._prune_static_tracks(active_suppressed)
             tracks = list(self.tracker.tracks)
         events = self.alarm.evaluate(tracks, self.caps)
         if self.forwarder.enabled:

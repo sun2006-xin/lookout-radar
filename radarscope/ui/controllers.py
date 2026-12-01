@@ -126,7 +126,7 @@ class ReaderThread(QThread):
     def __init__(self, driver, parent=None, caps=None,
                  thresh_getter=None, cfar_getter=None, stall_timeout_s: float = 0.0,
                  post_processor=None, calib_getter=None, control_getter=None,
-                 pose_getter=None):
+                 pose_getter=None, pose_updater=None):
         super().__init__(parent)
         self.driver = driver
         self._caps = caps
@@ -137,6 +137,7 @@ class ReaderThread(QThread):
         self._calib_getter = calib_getter
         self._control_getter = control_getter
         self._pose_getter = pose_getter
+        self._pose_updater = pose_updater
         self._alive = True
 
     def stop(self) -> None:
@@ -153,8 +154,20 @@ class ReaderThread(QThread):
                 return
             if frame is not None:
                 last_rx = time.monotonic()
+                meta = frame.meta if isinstance(frame.meta, dict) else {}
+                raw_pose = meta.get("carrier_pose")
+                if raw_pose is not None and not frame.has_scan and not frame.has_targets:
+                    if self._pose_updater is not None:
+                        try:
+                            self._pose_updater(raw_pose)
+                        except Exception as exc:
+                            LOG.debug("更新载体位姿失败：%s", exc)
+                    continue
                 if self._caps is not None:
                     try:
+                        if frame.meta is None:
+                            frame.meta = {}
+                        frame.meta.setdefault("_native_targets", bool(frame.has_targets))
                         calib_res = self._calib_getter() if self._calib_getter is not None else (None, False)
                         if isinstance(calib_res, tuple) and len(calib_res) == 3:
                             calib_val, pose_val, world_flag = calib_res
@@ -179,6 +192,8 @@ class ReaderThread(QThread):
                         frame.meta["_normalized"] = True
                         if self._post_processor is not None:
                             frame = self._post_processor(frame)
+                            if frame is None:
+                                continue
                     except Exception as exc:
                         LOG.warning("后台流水线处理异常（跳过帧）：%s", exc)
                         continue
@@ -389,6 +404,7 @@ class ConnectionController:
             post_processor=getattr(self, "_process_frame_bg", None),
             calib_getter=getattr(self, "_get_calib_pose_and_world", getattr(self, "_get_calib_and_world", None)),
             pose_getter=getattr(self, "_get_carrier_pose", None),
+            pose_updater=getattr(self, "_update_carrier_pose_from_raw", None),
             control_getter=getattr(self, "_get_sw_video_control", getattr(self, "_get_video_control", None)),
         )
         self.reader.frameReady.connect(self._on_frame)
@@ -433,6 +449,8 @@ class ConnectionController:
         self._teardown_reader()
         if hasattr(self, "_reset_hw_video_state"):
             self._reset_hw_video_state()
+        if hasattr(self, "_clear_carrier_state"):
+            self._clear_carrier_state()
         if self.store.session_id is not None:
             self.store.end_session(reason)
         self.btn_conn.setText("连接")
@@ -587,18 +605,19 @@ class ConnectionController:
         try:
             kind, line = ready_q.get(timeout=startup_timeout)
         except queue.Empty:
-            diag = " | ".join(tail_lines)
             self.stop_hardware_sim()
+            diag = " | ".join(tail_lines)
             raise RuntimeError(
                 f"虚拟硬件子进程启动超时（{startup_timeout:.1f}s 内未收到 LISTENING 握手）"
                 + (f"：{diag}" if diag else "")
             )
 
         if kind != "listening" or not line:
-            diag = " | ".join(tail_lines)
+            exit_code = proc.poll()
             self.stop_hardware_sim()
+            diag = " | ".join(tail_lines)
             raise RuntimeError(
-                f"虚拟硬件子进程启动失败（exit={proc.poll()}）"
+                f"虚拟硬件子进程启动失败（exit={exit_code}）"
                 + (f"：{diag}" if diag else "")
             )
 
@@ -608,10 +627,11 @@ class ConnectionController:
             raise RuntimeError(f"虚拟硬件子进程握手格式无效：{line!r}")
         endpoint = parts[1]
 
-        if proc.poll() is not None:
-            diag = " | ".join(tail_lines)
+        exit_code = proc.poll()
+        if exit_code is not None:
             self.stop_hardware_sim()
-            raise RuntimeError(f"虚拟硬件子进程在握手后意外退出（exit={proc.returncode}）：{diag}")
+            diag = " | ".join(tail_lines)
+            raise RuntimeError(f"虚拟硬件子进程在握手后意外退出（exit={exit_code}）：{diag}")
 
         return endpoint
 

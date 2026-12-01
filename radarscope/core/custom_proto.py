@@ -81,7 +81,7 @@ class CustomProtocolSpec:
 
 
 def builtin_presets() -> list[CustomProtocolSpec]:
-    """开箱内置 7 套通用消费/工业/航海/车载雷达协议模板。"""
+    """开箱内置 11 套通用消费/工业/航海/车载雷达协议模板。"""
     return [
         CustomProtocolSpec(
             id="nmea_ttm",
@@ -722,7 +722,11 @@ class CustomGenericDriver(RadarDriver):
 
     def capabilities(self) -> Capabilities:
         spec = self._spec
-        has_v = spec.mode in ("nmea_ttm", "json_lines") or spec.col_vx >= 0 or len(spec.struct_fmt) >= 4
+        has_v = (
+            spec.mode in ("nmea_ttm", "json_lines")
+            or (spec.mode in ("csv_xy", "csv_polar") and spec.col_vx >= 0)
+            or (spec.mode == "binary_fixed" and len(spec.struct_fmt) >= 4)
+        )
         return Capabilities(
             name=spec.label,
             form=spec.form,

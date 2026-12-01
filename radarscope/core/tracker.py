@@ -254,6 +254,13 @@ class Tracker:
         self._states.clear()
         self._next_id = 1
 
+    def drop_track(self, tid: int) -> bool:
+        """移除指定航迹及其内部滤波器状态，返回是否实际删除。"""
+        before = len(self.tracks)
+        self.tracks = [t for t in self.tracks if t.tid != tid]
+        removed_state = self._states.pop(tid, None) is not None
+        return len(self.tracks) < before or removed_state
+
     def _make_internal(self, det: Target) -> _TrackInternal:
         x0 = np.array([det.x, det.y, det.z, det.vx, det.vy, det.vz], dtype=np.float64)
         R0 = _cartesian_meas_cov(det.x, det.y, sigma_az_rad=self.sigma_az_rad)

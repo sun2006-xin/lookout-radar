@@ -143,9 +143,14 @@ class LD2450Driver(RadarDriver):
             return False
 
         frames: list[bytes] = []
+        pending_mode: str | None = None
         if cmd is not None:
             if isinstance(cmd, (bytes, bytearray)):
-                frames.append(bytes(cmd))
+                raw_cmd = bytes(cmd)
+                if not raw_cmd:
+                    self._last_cmd_status = "empty_cmd"
+                    return False
+                frames.append(raw_cmd)
             else:
                 key = str(cmd).strip().lower()
                 alias = {"single": "single_target", "multi": "multi_target"}.get(key, key)
@@ -169,7 +174,7 @@ class LD2450Driver(RadarDriver):
             for step in ("enable_cfg", target_cmd, "end_cfg"):
                 word, payload = _LD2450_CMDS[step]
                 frames.append(build_command(_CMD_H, word.to_bytes(2, "little") + payload, _CMD_T))
-            self._mode = "single" if target_cmd == "single_target" else "multi"
+            pending_mode = "single" if target_cmd == "single_target" else "multi"
 
         if not frames:
             self._last_cmd_status = "empty"
@@ -180,6 +185,8 @@ class LD2450Driver(RadarDriver):
         except Exception as exc:
             self._last_cmd_status = f"error:{exc}"
             return False
+        if pending_mode is not None:
+            self._mode = pending_mode
         self._last_cmd_status = f"ok:{mode or cmd}"
         return True
 

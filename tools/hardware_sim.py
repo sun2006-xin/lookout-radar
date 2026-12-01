@@ -785,13 +785,18 @@ class HardwareSimServer:
 
     def _encode_mcu_car_locked(self) -> bytes:
         ts_ms = int(self._sim_ts * 1000.0) & 0xFFFFFFFF
+        yaw_rad = math.radians(self._carrier_yaw_deg)
+        cy_cos = math.cos(yaw_rad)
+        cy_sin = math.sin(yaw_rad)
+        body_vx = self._carrier_vx * cy_cos - self._carrier_vy * cy_sin
+        body_vy = self._carrier_vx * cy_sin + self._carrier_vy * cy_cos
         pose = encode_car_pose_frame(
             ts_ms,
             self._carrier_x,
             self._carrier_y,
             self._carrier_yaw_deg,
-            self._carrier_vx,
-            self._carrier_vy,
+            body_vx,
+            body_vy,
         )
         polar = self._encode_mcu_servo_locked()
         return pose + polar

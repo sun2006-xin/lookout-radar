@@ -397,7 +397,7 @@ def _apply_calib_and_pose(
 
     from .calibration import apply_sweep_and_pose
 
-    sweep_dir = int(frame.meta.get("sweep_dir", 0))
+    sweep_dir = int(frame.meta.get("sweep_dir") or 0)
     use_calib = calib if do_calib else None
     use_pose = eff_pose if do_world else None
 
@@ -510,10 +510,19 @@ def range_profile(frame: RadarFrame) -> np.ndarray:
 class ClutterMap:
     """静态杂波背景图（EMA 均值学习与静止背景抑制，支持极坐标扫描及世界系波束质心静态杂波抑制）。"""
 
-    def __init__(self, alpha: float = 0.12, gain: float = 0.85, warmup: int = 5) -> None:
+    def __init__(
+        self,
+        alpha: float = 0.12,
+        gain: float = 0.85,
+        warmup: int = 5,
+        anchor_ttl_s: float = 15.0,
+        max_anchors: int = 256,
+    ) -> None:
         self.alpha = float(alpha)
         self.gain = float(gain)
         self.warmup = int(warmup)
+        self.anchor_ttl_s = max(1.0, float(anchor_ttl_s))
+        self.max_anchors = max(16, int(max_anchors))
         self.enabled: bool = False
         self._bg: np.ndarray | None = None
         self._row_hits: np.ndarray | None = None
@@ -521,6 +530,7 @@ class ClutterMap:
         self._anchors: list[dict] = []
         self._sweep_id: int = 0
         self._prev_sweep_dir: int | None = None
+        self._last_sweep_ts: float | None = None
 
     def reset(self) -> None:
         self._bg = None
@@ -529,6 +539,17 @@ class ClutterMap:
         self._anchors.clear()
         self._sweep_id = 0
         self._prev_sweep_dir = None
+        self._last_sweep_ts = None
+
+    def suppressed_centers(self) -> list[tuple[float, float]]:
+        """返回当前杂波图中已确认为静态杂波的质心坐标列表。"""
+        out: list[tuple[float, float]] = []
+        for a in self._anchors:
+            if a.get("suppressed") and a.get("sweeps"):
+                _, wx, wy, ws, _ = a["sweeps"][-1]
+                if ws > 0.0:
+                    out.append((wx / ws, wy / ws))
+        return out
 
     def apply(self, frame: RadarFrame) -> RadarFrame:
         if not self.enabled or not frame.has_scan or frame.scan is None:
@@ -577,9 +598,26 @@ class ClutterMap:
         """基于多扫掠 SNR 加权质心的静态目标杂波抑制，返回 (保留目标, 已抑制静态杂波中心)。"""
         if not self.enabled:
             return [t for t in targets if t.snr >= min_snr], []
-        if sweep_dir is not None and sweep_dir != self._prev_sweep_dir:
-            self._sweep_id += 1
+
+        if self._anchors:
+            self._anchors = [
+                a for a in self._anchors
+                if -1.0 <= (timestamp - float(a.get("last_ts", timestamp))) <= self.anchor_ttl_s
+            ]
+
+        revisit_gap_s = 0.25
+        if sweep_dir is not None and sweep_dir != 0 and sweep_dir != self._prev_sweep_dir:
+            if self._prev_sweep_dir is not None:
+                self._sweep_id += 1
             self._prev_sweep_dir = sweep_dir
+            self._last_sweep_ts = timestamp
+        elif self._last_sweep_ts is None:
+            self._last_sweep_ts = timestamp
+        elif timestamp < self._last_sweep_ts or (
+            (sweep_dir is None or sweep_dir == 0) and (timestamp - self._last_sweep_ts) >= revisit_gap_s
+        ) or (timestamp - self._last_sweep_ts) >= 0.65:
+            self._sweep_id += 1
+            self._last_sweep_ts = timestamp
 
         kept: list[Target] = []
         suppressed_centers: list[tuple[float, float]] = []
@@ -598,14 +636,18 @@ class ClutterMap:
                 matched = {
                     "sweeps": [(timestamp, t.x * w, t.y * w, w, self._sweep_id)],
                     "suppressed": False,
+                    "last_ts": timestamp,
                 }
                 self._anchors.append(matched)
                 if t.snr >= min_snr:
                     kept.append(t)
                 continue
 
+            matched["last_ts"] = timestamp
             sws = matched["sweeps"]
-            if sws[-1][4] == self._sweep_id:
+            if timestamp < sws[-1][0]:
+                sws[:] = [(timestamp, t.x * w, t.y * w, w, self._sweep_id)]
+            elif sws[-1][4] == self._sweep_id and (timestamp - sws[-1][0]) < revisit_gap_s:
                 t0, wx0, wy0, ws0, sid0 = sws[-1]
                 sws[-1] = (timestamp, wx0 + t.x * w, wy0 + t.y * w, ws0 + w, sid0)
             else:
@@ -627,6 +669,12 @@ class ClutterMap:
                 suppressed_centers.append((sws[-1][1] / sws[-1][3], sws[-1][2] / sws[-1][3]))
             elif t.snr >= min_snr:
                 kept.append(t)
+
+        if len(self._anchors) > self.max_anchors:
+            self._anchors.sort(
+                key=lambda a: (bool(a.get("suppressed", False)), float(a.get("last_ts", 0.0)))
+            )
+            self._anchors = self._anchors[-self.max_anchors:]
 
         return kept, suppressed_centers
 

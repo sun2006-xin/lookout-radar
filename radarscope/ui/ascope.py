@@ -66,6 +66,8 @@ class AScopeWidget(QWidget):
         self._prof = range_profile(frame)
         if frame.r_axis is not None and frame.r_axis.size == self._prof.size:
             self._r = frame.r_axis
+        else:
+            self._r = None
         env = cfar_envelope
         if env is None and isinstance(frame.meta, dict):
             env = frame.meta.get("cfar_envelope")
