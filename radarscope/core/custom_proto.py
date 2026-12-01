@@ -722,7 +722,7 @@ class CustomGenericDriver(RadarDriver):
 
     def capabilities(self) -> Capabilities:
         spec = self._spec
-        has_v = spec.mode in ("nmea_ttm", "json_lines", "binary_mcu_polar") or spec.col_vx >= 0 or len(spec.struct_fmt) >= 4
+        has_v = spec.mode in ("nmea_ttm", "json_lines") or spec.col_vx >= 0 or len(spec.struct_fmt) >= 4
         return Capabilities(
             name=spec.label,
             form=spec.form,
@@ -759,9 +759,6 @@ class CustomGenericDriver(RadarDriver):
             self._dec = None
 
     def _build_frame(self, caps: Capabilities, tgts: list[Target], extra_meta: dict | None = None) -> RadarFrame:
-        f = pipeline.synthesize_scan(caps, tgts)
-        f.timestamp = time.monotonic()
-        f.source = self._endpoint
         meta = {
             "good": self._good,
             "bad": self._bad,
@@ -770,6 +767,16 @@ class CustomGenericDriver(RadarDriver):
         }
         if extra_meta:
             meta.update(extra_meta)
+        if extra_meta and "carrier_pose" in extra_meta and not tgts and "sweep_dir" not in extra_meta:
+            return RadarFrame(
+                timestamp=time.monotonic(),
+                targets=[],
+                source=self._endpoint,
+                meta=meta,
+            )
+        f = pipeline.synthesize_scan(caps, tgts)
+        f.timestamp = time.monotonic()
+        f.source = self._endpoint
         f.meta = meta
         return f
 

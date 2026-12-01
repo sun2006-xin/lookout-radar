@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from math import degrees, radians
+from math import degrees, hypot, radians
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -364,6 +364,7 @@ def _apply_calib_and_pose(
     calib: SweepCalib | None,
     pose: CarrierPose | None,
     world_frame: bool,
+    has_velocity: bool = True,
 ) -> RadarFrame:
     """对帧内目标与 az_axis 施加舵机回差、安装偏置及载体世界系稳态变换（幂等）。"""
     if frame.meta is None:
@@ -408,6 +409,7 @@ def _apply_calib_and_pose(
                 calib=use_calib,
                 pose=use_pose,
                 world_frame=do_world,
+                has_velocity=has_velocity,
             )
             for t in frame.targets
         ]
@@ -421,6 +423,8 @@ def _apply_calib_and_pose(
     if shift_deg != 0.0 and frame.az_axis is not None:
         dt = frame.az_axis.dtype if np.issubdtype(frame.az_axis.dtype, np.floating) else np.float32
         frame.az_axis = (frame.az_axis + radians(shift_deg)).astype(dt, copy=False)
+    if frame.meta.get("mcu_az_deg") is not None:
+        frame.meta["_beam_az_rad"] = radians(float(frame.meta["mcu_az_deg"]) + shift_deg)
 
     if do_calib:
         applied["calib"] = True
@@ -479,21 +483,21 @@ def normalize(
             env = compute_cfar_envelope(frame, threshold=threshold, cfar_mode=cfar_mode)
             if env is not None:
                 frame.meta["cfar_envelope"] = env
-        return _apply_calib_and_pose(frame, calib, pose, world_frame)
+        return _apply_calib_and_pose(frame, calib, pose, world_frame, has_velocity=caps.has_velocity)
 
     if frame.has_targets:
         synth = synthesize_scan(caps, frame.targets)
         synth.timestamp = frame.timestamp
         synth.source = frame.source
         synth.meta = dict(frame.meta) if frame.meta is not None else {}
-        return _apply_calib_and_pose(synth, calib, pose, world_frame)
+        return _apply_calib_and_pose(synth, calib, pose, world_frame, has_velocity=caps.has_velocity)
 
     # 什么都没有：给一张空图，界面不至于崩
     empty = synthesize_scan(caps, [])
     empty.timestamp = frame.timestamp
     empty.source = frame.source
     empty.meta = dict(frame.meta) if frame.meta is not None else {}
-    return _apply_calib_and_pose(empty, calib, pose, world_frame)
+    return _apply_calib_and_pose(empty, calib, pose, world_frame, has_velocity=caps.has_velocity)
 
 
 def range_profile(frame: RadarFrame) -> np.ndarray:
@@ -504,7 +508,7 @@ def range_profile(frame: RadarFrame) -> np.ndarray:
 
 
 class ClutterMap:
-    """静态杂波背景图（EMA 均值学习与静止背景抑制，借鉴 Smart Radar 杂波掩膜）。"""
+    """静态杂波背景图（EMA 均值学习与静止背景抑制，支持极坐标扫描及世界系波束质心静态杂波抑制）。"""
 
     def __init__(self, alpha: float = 0.12, gain: float = 0.85, warmup: int = 5) -> None:
         self.alpha = float(alpha)
@@ -512,11 +516,19 @@ class ClutterMap:
         self.warmup = int(warmup)
         self.enabled: bool = False
         self._bg: np.ndarray | None = None
+        self._row_hits: np.ndarray | None = None
         self.frames: int = 0
+        self._anchors: list[dict] = []
+        self._sweep_id: int = 0
+        self._prev_sweep_dir: int | None = None
 
     def reset(self) -> None:
         self._bg = None
+        self._row_hits = None
         self.frames = 0
+        self._anchors.clear()
+        self._sweep_id = 0
+        self._prev_sweep_dir = None
 
     def apply(self, frame: RadarFrame) -> RadarFrame:
         if not self.enabled or not frame.has_scan or frame.scan is None:
@@ -524,15 +536,99 @@ class ClutterMap:
         scan = frame.scan.astype(np.float32, copy=False)
         if self._bg is None or self._bg.shape != scan.shape:
             self._bg = scan.copy()
+            self._row_hits = np.zeros(scan.shape[0], dtype=np.int32)
             self.frames = 1
             return frame
         self.frames += 1
+
+        meta = frame.meta if isinstance(frame.meta, dict) else {}
+        if ("_beam_az_rad" in meta or "mcu_az_deg" in meta) and frame.az_axis is not None:
+            beam_rad = float(meta.get("_beam_az_rad", radians(float(meta["mcu_az_deg"]))))
+            d_az = np.abs((frame.az_axis - beam_rad + np.pi) % (2.0 * np.pi) - np.pi)
+            active = d_az <= radians(8.0)
+            if np.any(active):
+                if self._row_hits is None or self._row_hits.size != scan.shape[0]:
+                    self._row_hits = np.zeros(scan.shape[0], dtype=np.int32)
+                bg_prev = self._bg[active].copy()
+                self._bg[active] = (1.0 - self.alpha) * self._bg[active] + self.alpha * scan[active]
+                self._row_hits[active] += 1
+                ready = active & (self._row_hits >= self.warmup)
+                if np.any(ready):
+                    sub_prev = bg_prev[ready[active]]
+                    out = scan.copy()
+                    out[ready] = np.clip(scan[ready] - self.gain * sub_prev, 0.0, 1.0)
+                    frame.scan = out
+            return frame
+
         # 先用上一帧学到的静止背景做减法，再用缓慢 EMA 更新背景，避免把刚进入的运动目标也当成背景减掉
         bg_prev = self._bg
         self._bg = (1.0 - self.alpha) * self._bg + self.alpha * scan
         if self.frames >= self.warmup:
             frame.scan = np.clip(scan - self.gain * bg_prev, 0.0, 1.0)
         return frame
+
+    def suppress_static_targets(
+        self,
+        targets: list[Target],
+        timestamp: float,
+        sweep_dir: int | None = None,
+        min_snr: float = 0.0,
+    ) -> tuple[list[Target], list[tuple[float, float]]]:
+        """基于多扫掠 SNR 加权质心的静态目标杂波抑制，返回 (保留目标, 已抑制静态杂波中心)。"""
+        if not self.enabled:
+            return [t for t in targets if t.snr >= min_snr], []
+        if sweep_dir is not None and sweep_dir != self._prev_sweep_dir:
+            self._sweep_id += 1
+            self._prev_sweep_dir = sweep_dir
+
+        kept: list[Target] = []
+        suppressed_centers: list[tuple[float, float]] = []
+        for t in targets:
+            w = max(0.05, float(t.snr))
+            matched: dict | None = None
+            best_d = 0.70
+            for anchor in self._anchors:
+                _, wx, wy, ws, _ = anchor["sweeps"][-1]
+                d = hypot(t.x - wx / ws, t.y - wy / ws)
+                if d < best_d:
+                    best_d = d
+                    matched = anchor
+
+            if matched is None:
+                matched = {
+                    "sweeps": [(timestamp, t.x * w, t.y * w, w, self._sweep_id)],
+                    "suppressed": False,
+                }
+                self._anchors.append(matched)
+                if t.snr >= min_snr:
+                    kept.append(t)
+                continue
+
+            sws = matched["sweeps"]
+            if sws[-1][4] == self._sweep_id:
+                t0, wx0, wy0, ws0, sid0 = sws[-1]
+                sws[-1] = (timestamp, wx0 + t.x * w, wy0 + t.y * w, ws0 + w, sid0)
+            else:
+                sws.append((timestamp, t.x * w, t.y * w, w, self._sweep_id))
+                if len(sws) > 16:
+                    del sws[0]
+
+            if len(sws) >= 3:
+                p0x, p0y = sws[0][1] / sws[0][3], sws[0][2] / sws[0][3]
+                p1x, p1y = sws[-1][1] / sws[-1][3], sws[-1][2] / sws[-1][3]
+                dt_span = sws[-1][0] - sws[0][0]
+                end_spd = hypot(p1x - p0x, p1y - p0y) / max(0.2, dt_span)
+                if dt_span >= 0.75 and end_spd < 0.14:
+                    matched["suppressed"] = True
+                elif end_spd >= 0.18:
+                    matched["suppressed"] = False
+
+            if matched["suppressed"]:
+                suppressed_centers.append((sws[-1][1] / sws[-1][3], sws[-1][2] / sws[-1][3]))
+            elif t.snr >= min_snr:
+                kept.append(t)
+
+        return kept, suppressed_centers
 
 
 class LandMask:

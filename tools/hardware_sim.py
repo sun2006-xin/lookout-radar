@@ -784,7 +784,6 @@ class HardwareSimServer:
         return encode_mcu_polar_frame(ts_ms, reported_az, self._servo_dir, samples[:255])
 
     def _encode_mcu_car_locked(self) -> bytes:
-        polar = self._encode_mcu_servo_locked()
         ts_ms = int(self._sim_ts * 1000.0) & 0xFFFFFFFF
         pose = encode_car_pose_frame(
             ts_ms,
@@ -794,7 +793,8 @@ class HardwareSimServer:
             self._carrier_vx,
             self._carrier_vy,
         )
-        return polar + pose
+        polar = self._encode_mcu_servo_locked()
+        return pose + polar
 
     def _split_chunks(self, payload: bytes) -> list[bytes]:
         if not self.chunk_jitter or len(payload) <= 4:

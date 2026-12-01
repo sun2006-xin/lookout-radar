@@ -205,6 +205,7 @@ class Tracker:
         gating_mode: str = "euclidean",
         maha_gate: float = 4.5,
         use_vel_meas: bool = False,
+        sigma_az_rad: float = 0.035,
     ) -> None:
         self.gate_m = gate_m
         self.max_missed_s = max_missed_s
@@ -216,6 +217,7 @@ class Tracker:
         self.gating_mode = gating_mode if gating_mode in self.GATING_MODES else "euclidean"
         self.maha_gate = max(1.5, float(maha_gate))
         self.use_vel_meas = bool(use_vel_meas)
+        self.sigma_az_rad = max(1e-3, float(sigma_az_rad))
         self.confirm_hits = max(1, int(confirm_hits))
         self.confirm_window = max(self.confirm_hits, int(confirm_window))
         self.tracks: list[Target] = []
@@ -230,9 +232,12 @@ class Tracker:
         filter_mode: str | None = None,
         confirm_hits: int | None = None,
         confirm_window: int | None = None,
+        sigma_az_rad: float | None = None,
     ) -> None:
         if gate_m is not None:
             self.gate_m = max(0.3, float(gate_m))
+        if sigma_az_rad is not None:
+            self.sigma_az_rad = max(1e-3, float(sigma_az_rad))
         if assoc_mode in self.ASSOC_MODES:
             self.assoc_mode = assoc_mode
         if filter_mode in self.FILTER_MODES:
@@ -251,7 +256,7 @@ class Tracker:
 
     def _make_internal(self, det: Target) -> _TrackInternal:
         x0 = np.array([det.x, det.y, det.z, det.vx, det.vy, det.vz], dtype=np.float64)
-        R0 = _cartesian_meas_cov(det.x, det.y)
+        R0 = _cartesian_meas_cov(det.x, det.y, sigma_az_rad=self.sigma_az_rad)
         r_dist = hypot(det.x, det.y)
         v_var = max(12.0, (0.006 * r_dist) ** 2)
         P0 = np.diag([R0[0, 0], R0[1, 1], max(0.16, (0.005 * r_dist) ** 2), v_var, v_var, 0.5])
@@ -299,7 +304,7 @@ class Tracker:
 
     def _sync_track_from_state(self, trk: Target, st: _TrackInternal) -> None:
         if self.filter_mode == "alpha_beta":
-            R0 = _cartesian_meas_cov(trk.x, trk.y)
+            R0 = _cartesian_meas_cov(trk.x, trk.y, sigma_az_rad=self.sigma_az_rad)
             trk.cov_x, trk.cov_y, trk.cov_xy = float(R0[0, 0]), float(R0[1, 1]), float(R0[0, 1])
             return
         if self.filter_mode == "imm3d":
@@ -327,7 +332,7 @@ class Tracker:
         if self.gating_mode == "mahalanobis" and self.filter_mode != "alpha_beta" and trk.age > 3:
             if d > self.gate_m * 1.8:
                 return None
-            R_xy = _cartesian_meas_cov(det.x, det.y)
+            R_xy = _cartesian_meas_cov(det.x, det.y, sigma_az_rad=self.sigma_az_rad)
             S00 = max(1e-4, float(trk.cov_x) + float(R_xy[0, 0]))
             S11 = max(1e-4, float(trk.cov_y) + float(R_xy[1, 1]))
             S01 = float(trk.cov_xy) + float(R_xy[0, 1])
@@ -423,7 +428,7 @@ class Tracker:
                 self._sync_track_from_state(trk, st)
             else:
                 meas = np.array([det.x, det.y, det.z], dtype=np.float64)
-                R_xy = _cartesian_meas_cov(det.x, det.y)
+                R_xy = _cartesian_meas_cov(det.x, det.y, sigma_az_rad=self.sigma_az_rad)
                 r_z = max(0.04, (0.005 * det.rng) ** 2)
                 vxy = (det.vx, det.vy) if (self.use_vel_meas and (abs(det.vx) > 1e-4 or abs(det.vy) > 1e-4)) else None
                 prev_vx, prev_vy = trk.vx, trk.vy

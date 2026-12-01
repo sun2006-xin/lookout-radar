@@ -4270,24 +4270,114 @@ def test_sil_external_hardware_closed_loop() -> None:
         rt.close()
         _REGISTRY.pop("_sil_pose_stub", None)
 
-    # 3. ti_mmwave 真 TCP Socket 闭环考核
+    # 3. 纯位姿遥测空帧屏蔽 + close() 异常隔离
+    class _TelemetryAndFailCloseDriver(RadarDriver):
+        id = "_sil_telemetry_stub"
+        label = "SIL Telemetry Stub"
+
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def capabilities(self) -> Capabilities:
+            return Capabilities(
+                name="TelStub", form="omni", has_scan=True, has_azimuth=True,
+                has_targets=True, range_min=0.2, range_max=20.0, az_fov=360.0,
+            )
+
+        def open(self, **kwargs) -> None:
+            self._calls = 0
+
+        def read(self) -> RadarFrame | None:
+            self._calls += 1
+            if self._calls == 1:
+                return RadarFrame(
+                    timestamp=1.0,
+                    scan=None,
+                    targets=[],
+                    meta={"carrier_pose": {"ts_ms": 100, "x": 3.5, "y": -1.2, "yaw_deg": 45.0, "vx": 0.8, "vy": 0.2}},
+                )
+            return None
+
+        def close(self) -> None:
+            raise RuntimeError("simulated driver close failure")
+
+    register(_TelemetryAndFailCloseDriver)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td_rt:
+        rt_tel = RadarEngineRuntime(
+            driver_id="_sil_telemetry_stub",
+            db_path=Path(td_rt) / "rt.db",
+            archive_path=Path(td_rt) / "rt.rad",
+            world_frame=True,
+        )
+        rt_tel.clutter_map.enabled = True
+        rt_tel.open()
+        try:
+            f_tel = rt_tel.step()
+            assert f_tel is None, "纯 carrier_pose 空帧不应产生输出帧"
+            assert rt_tel.latest_pose is not None and abs(rt_tel.latest_pose.x - 3.5) < 1e-6
+            assert rt_tel.frames == 0, f"纯位姿空帧不应推动 frames 计数: {rt_tel.frames}"
+            assert rt_tel.clutter_map.frames == 0, "纯位姿空帧不应污染 ClutterMap"
+            assert len(rt_tel.tracker.tracks) == 0, "纯位姿空帧不应喂入 Tracker"
+        finally:
+            rt_tel.close()
+            assert rt_tel.store is None and rt_tel.archive is None, "driver.close() 抛错不得阻断 archive/store 清理"
+            _REGISTRY.pop("_sil_telemetry_stub", None)
+
+    # 4. mcu_car 必须先发 0x02 位姿包再发 0x01 极坐标包；OSPA 截断上限必须为标准 10.0
+    import tools.eval_sil as eval_sil_mod
+    from tools.hardware_sim import HardwareSimServer
+    assert eval_sil_mod._OSPA_CUTOFF_M >= 5.0 and eval_sil_mod._OSPA_CUTOFF_M == 10.0, (
+        f"OSPA 截断上限严禁人为收窄: {eval_sil_mod._OSPA_CUTOFF_M}"
+    )
+    sim_order = HardwareSimServer(protocol="mcu_car", car_speed=1.0)
+    with sim_order._lock:
+        pkt_car = sim_order._encode_mcu_car_locked()
+    idx_pose = pkt_car.find(b"\xaa\x55\x1b\x00\x02")
+    idx_polar = pkt_car.find(b"\xaa\x55")
+    assert idx_pose == 0 and pkt_car.find(b"\xaa\x55", 2) > idx_pose, (
+        f"mcu_car 必须先发 0x02 位姿包再发 0x01 极坐标包: idx_pose={idx_pose}"
+    )
+
+    # 5. ti_mmwave 真 TCP Socket 闭环考核
     res_ti = run_sil_benchmark(protocol="ti_mmwave", duration_s=1.2, rate_hz=20.0)
     assert res_ti["protocol"] == "ti_mmwave"
     assert res_ti["frames"] >= 8, f"ti_mmwave 帧数不足: {res_ti}"
     assert res_ti["good_frames"] >= 8, f"ti_mmwave 好帧不足: {res_ti}"
     assert res_ti["bad_frames"] == 0, f"ti_mmwave 不应产生错帧: {res_ti}"
-    assert res_ti["mean_ospa"] < 2.5, f"ti_mmwave OSPA 超标: {res_ti}"
+    assert res_ti["mean_ospa"] < 1.0, f"ti_mmwave mean_ospa 超标: {res_ti}"
+    assert res_ti["steady_ospa"] < 1.0 and res_ti["steady_gospa"] < 1.0, res_ti
+    assert res_ti["tracks_final"] == 3, f"ti_mmwave 终态航迹数应收敛至 3: {res_ti}"
 
-    # 4. mcu_servo 真 TCP Socket + backlash_deg=3.0 回差补偿闭环考核
-    res_servo = run_sil_benchmark(protocol="mcu_servo", duration_s=1.2, backlash_deg=3.0, rate_hz=20.0)
+    # 6. mcu_servo 真 TCP Socket + backlash_deg=3.0 完整往返 + 静态杂波抑制闭环考核
+    res_servo = run_sil_benchmark(protocol="mcu_servo", duration_s=2.0, backlash_deg=3.0, rate_hz=40.0)
     assert res_servo["protocol"] == "mcu_servo"
-    assert res_servo["frames"] >= 8, f"mcu_servo 帧数不足: {res_servo}"
+    assert res_servo["frames"] >= 40, f"mcu_servo 完整往返帧数不足: {res_servo}"
     assert res_servo["bad_frames"] == 0, f"mcu_servo 不应产生错帧: {res_servo}"
-    assert res_servo["mean_ospa"] < 2.0, f"mcu_servo OSPA 超标: {res_servo}"
+    assert res_servo["steady_ospa"] < 2.0, f"mcu_servo steady_ospa 超标: {res_servo}"
+    assert res_servo["steady_gospa"] < 3.0, f"mcu_servo steady_gospa 超标: {res_servo}"
+    assert res_servo["tracks_final"] == 3, f"mcu_servo 静态墙体杂波未抑制: {res_servo}"
 
-    # 5. mcu_car 移动载体自速补偿闭环校验
-    res_car = run_sil_benchmark(protocol="mcu_car", duration_s=1.2, backlash_deg=3.0, car_speed=1.0, rate_hz=20.0)
-    assert res_car["frames"] >= 8 and res_car["bad_frames"] == 0 and res_car["mean_ospa"] < 2.0, res_car
+    # 7. 回差对照门禁：backlash_deg=6.0 下开启 SweepCalib 必须显著优于未补偿对照组
+    res_bl_on = run_sil_benchmark(
+        protocol="mcu_servo", duration_s=2.0, backlash_deg=6.0, rate_hz=40.0, enable_calib=True
+    )
+    res_bl_off = run_sil_benchmark(
+        protocol="mcu_servo", duration_s=2.0, backlash_deg=6.0, rate_hz=40.0, enable_calib=False
+    )
+    assert res_bl_on["steady_ospa"] < 2.0 and res_bl_on["steady_gospa"] < 3.0, res_bl_on
+    assert res_bl_on["tracks_final"] == 3, res_bl_on
+    assert res_bl_on["steady_ospa"] < res_bl_off["steady_ospa"] * 0.5, (
+        f"回差补偿未能显著降低 OSPA: on={res_bl_on} off={res_bl_off}"
+    )
+    assert res_bl_on["steady_gospa"] < res_bl_off["steady_gospa"] * 0.5, (
+        f"回差补偿未能显著降低 GOSPA: on={res_bl_on} off={res_bl_off}"
+    )
+
+    # 8. mcu_car 移动载体自速补偿 + 静态杂波抑制闭环校验
+    res_car = run_sil_benchmark(protocol="mcu_car", duration_s=2.0, backlash_deg=3.0, car_speed=1.0, rate_hz=40.0)
+    assert res_car["frames"] >= 40 and res_car["bad_frames"] == 0, res_car
+    assert res_car["steady_ospa"] < 2.0 and res_car["steady_gospa"] < 3.0, res_car
+    assert res_car["tracks_final"] == 3, f"mcu_car 静态墙体杂波未抑制: {res_car}"
 
     ok("Task 9: 全链路 SIL 闭环考核门禁（runtime 标定/位姿/调理 + ti_mmwave/mcu_servo/mcu_car OSPA 验证）")
 

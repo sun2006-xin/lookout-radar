@@ -214,6 +214,7 @@ def apply_sweep_and_pose(
     calib: SweepCalib | None = None,
     pose: CarrierPose | None = None,
     world_frame: bool = False,
+    has_velocity: bool = True,
 ) -> Target:
     """应用舵机回差与安装偏置至车体系；若 world_frame=True 则进一步映射至世界系并补偿自速。"""
     if calib is not None:
@@ -231,7 +232,10 @@ def apply_sweep_and_pose(
     if world_frame and pose is not None:
         pose_spec = SensorSpec(name="", x=pose.x, y=pose.y, bearing_deg=pose.yaw_deg)
         wx, wy = local_to_global(bx, by, pose_spec)
-        wvx, wvy = compensate_ego_doppler(replace(t, x=bx, y=by, vx=bvx, vy=bvy), pose)
+        if has_velocity or abs(bvx) > 1e-9 or abs(bvy) > 1e-9:
+            wvx, wvy = compensate_ego_doppler(replace(t, x=bx, y=by, vx=bvx, vy=bvy), pose)
+        else:
+            wvx, wvy = 0.0, 0.0
         return replace(t, x=wx, y=wy, vx=wvx, vy=wvy)
 
     return replace(t, x=bx, y=by, vx=bvx, vy=bvy)

@@ -9,6 +9,7 @@ CFAR/跟踪后产出的航迹之间的 OSPA / GOSPA 闭环精度，并输出 Mar
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 import time
 from pathlib import Path
@@ -38,7 +39,8 @@ _PROTOCOL_TO_DRIVER: dict[str, str] = {
     "mcu_servo": "mcu_servo",
     "mcu_car": "mcu_car",
 }
-_OSPA_CUTOFF_M = 2.0
+_OSPA_CUTOFF_M = 10.0
+LOG = logging.getLogger("radarscope.eval_sil")
 
 
 def _targets_from_truth(raw_targets: list[dict]) -> list[Target]:
@@ -70,22 +72,26 @@ def _targets_from_tracks(raw_tracks: list[dict]) -> list[Target]:
 
 def run_sil_benchmark(
     protocol: str = "ti_mmwave",
-    duration_s: float = 1.2,
+    duration_s: float | None = None,
     backlash_deg: float = 0.0,
     car_speed: float = 0.0,
-    rate_hz: float = 20.0,
+    rate_hz: float | None = None,
+    enable_calib: bool = True,
 ) -> dict:
-    """运行单协议全链路 TCP SIL 闭环考核，返回帧数、错帧与 OSPA/GOSPA 统计字典。"""
+    """运行单协议全链路 TCP SIL 闭环考核，返回总指标与稳态 OSPA/GOSPA 统计字典。"""
     if protocol not in _PROTOCOL_TO_DRIVER:
         raise ValueError(
             f"Unsupported protocol {protocol!r}; expected one of {sorted(_PROTOCOL_TO_DRIVER)}"
         )
     mapped_driver = _PROTOCOL_TO_DRIVER[protocol]
+    is_servo = protocol in ("mcu_servo", "mcu_car")
+    eff_duration = (2.0 if is_servo else 1.2) if duration_s is None else float(duration_s)
+    eff_rate = (40.0 if is_servo else 20.0) if rate_hz is None else float(rate_hz)
 
     # hardware_sim.py 在反向扫掠 (_servo_dir < 0) 时输出 reported_az = true_az - backlash_deg；
     # SweepCalib 对方位角叠加 reverse_offset_deg，故正值 +backlash_deg 可精确抵消回差双影。
     calib: SweepCalib | None = None
-    if protocol in ("mcu_servo", "mcu_car") and abs(float(backlash_deg)) > 1e-9:
+    if enable_calib and is_servo and abs(float(backlash_deg)) > 1e-9:
         calib = SweepCalib(forward_offset_deg=0.0, reverse_offset_deg=float(backlash_deg))
 
     srv = HardwareSimServer(
@@ -93,7 +99,7 @@ def run_sil_benchmark(
         transport="tcp",
         host="127.0.0.1",
         port=0,
-        rate_hz=rate_hz,
+        rate_hz=eff_rate,
         backlash_deg=backlash_deg,
         car_speed=car_speed,
     )
@@ -101,6 +107,9 @@ def run_sil_benchmark(
     rt: RadarEngineRuntime | None = None
     ospas: list[float] = []
     gospas: list[float] = []
+    locs: list[float] = []
+    fps: list[int] = []
+    fns: list[int] = []
     snap: dict = {"frames": 0, "good_frames": 0, "bad_frames": 0, "tracks": []}
 
     try:
@@ -110,12 +119,13 @@ def run_sil_benchmark(
             sweep_calib=calib,
             world_frame=(float(car_speed) > 0.0),
         )
+        rt.clutter_map.enabled = True
         rt.open()
-        deadline = time.monotonic() + max(0.1, float(duration_s))
+        deadline = time.monotonic() + max(0.1, eff_duration)
         while time.monotonic() < deadline:
             frame = rt.step()
             if frame is None:
-                time.sleep(0.005)
+                time.sleep(0.002)
                 continue
             snap = rt.snapshot()
             truth_tgts = _targets_from_truth(srv.truth_snapshot()["targets"])
@@ -124,11 +134,30 @@ def run_sil_benchmark(
             gospa_res = gospa_distance(truth_tgts, track_tgts, c=_OSPA_CUTOFF_M)
             ospas.append(float(ospa_val))
             gospas.append(float(gospa_res["gospa"]))
+            locs.append(float(gospa_res["loc"]))
+            fps.append(int(gospa_res["fp"]))
+            fns.append(int(gospa_res["fn"]))
         snap = rt.snapshot()
     finally:
         if rt is not None:
-            rt.close()
-        srv.stop()
+            try:
+                rt.close()
+            except Exception as exc:
+                LOG.warning("SIL runtime close failed: %s", exc)
+        try:
+            srv.stop()
+        except Exception as exc:
+            LOG.warning("SIL hardware sim stop failed: %s", exc)
+
+    if ospas:
+        steady_start = int(len(ospas) * 0.75) if is_servo and len(ospas) >= 8 else min(2, len(ospas) // 2)
+        s_ospas = ospas[steady_start:]
+        s_gospas = gospas[steady_start:]
+        s_locs = locs[steady_start:]
+        s_fps = fps[steady_start:]
+        s_fns = fns[steady_start:]
+    else:
+        s_ospas, s_gospas, s_locs, s_fps, s_fns = [float(_OSPA_CUTOFF_M)], [float(_OSPA_CUTOFF_M)], [0.0], [0], [0]
 
     return {
         "protocol": str(protocol),
@@ -137,37 +166,48 @@ def run_sil_benchmark(
         "bad_frames": int(snap.get("bad_frames", 0)),
         "mean_ospa": float(sum(ospas) / len(ospas)) if ospas else float(_OSPA_CUTOFF_M),
         "mean_gospa": float(sum(gospas) / len(gospas)) if gospas else float(_OSPA_CUTOFF_M),
+        "steady_ospa": float(sum(s_ospas) / len(s_ospas)),
+        "steady_gospa": float(sum(s_gospas) / len(s_gospas)),
+        "loc_error": float(sum(s_locs) / len(s_locs)),
+        "fp": int(sum(s_fps)),
+        "fn": int(sum(s_fns)),
         "tracks_final": len(snap.get("tracks", [])),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lookout 全链路 SIL 闭环精度考核")
-    parser.add_argument("--duration", type=float, default=1.2, help="单协议运行时长（秒）")
-    parser.add_argument("--rate", type=float, default=20.0, help="仿真发包频率（Hz）")
+    parser.add_argument("--duration", type=float, default=None, help="单协议运行时长（秒）")
+    parser.add_argument("--rate", type=float, default=None, help="仿真发包频率（Hz）")
     args = parser.parse_args(argv)
 
     cases = [
-        ("ti_mmwave", 0.0, 0.0),
-        ("ld2450", 0.0, 0.0),
-        ("mcu_servo (backlash=3°)", 3.0, 0.0),
-        ("mcu_car (speed=1m/s)", 3.0, 1.0),
+        ("ti_mmwave", "ti_mmwave", 0.0, 0.0, True),
+        ("ld2450", "ld2450", 0.0, 0.0, True),
+        ("mcu_servo (backlash=3°, calib)", "mcu_servo", 3.0, 0.0, True),
+        ("mcu_servo (backlash=6°, calib)", "mcu_servo", 6.0, 0.0, True),
+        ("mcu_servo (backlash=6°, no-calib)", "mcu_servo", 6.0, 0.0, False),
+        ("mcu_car (backlash=3°, speed=1m/s)", "mcu_car", 3.0, 1.0, True),
     ]
-    proto_keys = ["ti_mmwave", "ld2450", "mcu_servo", "mcu_car"]
 
-    print("| 协议场景 | 帧数 | 好帧 | 错帧 | 平均 OSPA | 平均 GOSPA | 终态航迹数 |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
-    for (label, bl, spd), proto in zip(cases, proto_keys):
+    print(
+        "| 协议场景 | 帧数 | 好帧 | 错帧 | 总 OSPA | 稳态 OSPA | 稳态 GOSPA | "
+        "定位误差 | FP | FN | 终态航迹数 |"
+    )
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for label, proto, bl, spd, cal in cases:
         res = run_sil_benchmark(
             protocol=proto,
             duration_s=args.duration,
             backlash_deg=bl,
             car_speed=spd,
             rate_hz=args.rate,
+            enable_calib=cal,
         )
         print(
             f"| {label} | {res['frames']} | {res['good_frames']} | {res['bad_frames']} | "
-            f"{res['mean_ospa']:.3f} | {res['mean_gospa']:.3f} | {res['tracks_final']} |"
+            f"{res['mean_ospa']:.3f} | {res['steady_ospa']:.3f} | {res['steady_gospa']:.3f} | "
+            f"{res['loc_error']:.3f} | {res['fp']} | {res['fn']} | {res['tracks_final']} |"
         )
     return 0
 

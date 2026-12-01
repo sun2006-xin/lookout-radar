@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from math import hypot
 from pathlib import Path
 from typing import Callable
 
@@ -68,6 +69,7 @@ class RadarEngineRuntime:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._beam_tracker_tuned = False
         self._last_ts = 0.0
         self.frames = 0
         self.good_frames = 0
@@ -90,6 +92,27 @@ class RadarEngineRuntime:
             self.store.start_session(self.driver_id, self.endpoint, self.caps, note="headless")
         return self.caps
 
+    def _prune_static_tracks(self, suppressed_centers: list[tuple[float, float]]) -> None:
+        alive: list[Target] = []
+        for tr in self.tracker.tracks:
+            spd = hypot(tr.vx, tr.vy)
+            drop = False
+            for sx, sy in suppressed_centers:
+                if hypot(tr.x - sx, tr.y - sy) < 0.70 and spd < 0.28:
+                    drop = True
+                    break
+                if tr.missed > 0.1 and hypot(
+                    tr.x - tr.vx * min(tr.missed, 2.0) - sx,
+                    tr.y - tr.vy * min(tr.missed, 2.0) - sy,
+                ) < 0.70:
+                    drop = True
+                    break
+            if drop:
+                self.tracker._states.pop(tr.tid, None)
+            else:
+                alive.append(tr)
+        self.tracker.tracks = alive
+
     def step(self) -> RadarFrame | None:
         """执行单步同步采集与处理；返回处理后的帧，无数据时返回 None。"""
         raw = self.driver.read()
@@ -101,6 +124,9 @@ class RadarEngineRuntime:
             self.latest_pose = raw_pose
         elif isinstance(raw_pose, dict):
             self.latest_pose = CarrierPose.from_dict(raw_pose)
+
+        if raw_pose is not None and not raw.has_scan and not raw.has_targets:
+            return None
 
         f = pipeline.normalize(
             raw,
@@ -114,29 +140,51 @@ class RadarEngineRuntime:
             stc=self.stc,
             ftc=self.ftc,
         )
-        if self.clutter_map.enabled and f.has_scan:
-            f = self.clutter_map.apply(f)
-            if self.clutter_map.frames >= self.clutter_map.warmup:
-                f.targets = pipeline.detect_targets(
-                    f, threshold=self.thresh,
-                    max_targets=max(8, self.caps.max_targets or 8),
-                    cfar_mode=self.cfar_mode,
-                )
         now = f.timestamp or time.monotonic()
         dt = (now - self._last_ts) if self._last_ts else 0.1
         self._last_ts = now
 
+        suppressed_centers: list[tuple[float, float]] = []
+        is_beam_spoke = "mcu_az_deg" in meta or "_beam_az_rad" in (f.meta or {})
+        if is_beam_spoke and not self._beam_tracker_tuned:
+            self.tracker.configure(gate_m=0.8, sigma_az_rad=0.06)
+            self._beam_tracker_tuned = True
+        if self.clutter_map.enabled:
+            if is_beam_spoke and f.has_targets:
+                if f.has_scan:
+                    f = self.clutter_map.apply(f)
+                f.targets, suppressed_centers = self.clutter_map.suppress_static_targets(
+                    f.targets,
+                    now,
+                    sweep_dir=meta.get("sweep_dir"),
+                    min_snr=min(self.thresh, 0.22),
+                )
+            elif f.has_scan and not f.has_targets:
+                f = self.clutter_map.apply(f)
+                if self.clutter_map.frames >= self.clutter_map.warmup:
+                    f.targets = pipeline.detect_targets(
+                        f, threshold=self.thresh,
+                        max_targets=max(8, self.caps.max_targets or 8),
+                        cfar_mode=self.cfar_mode,
+                    )
+
         tracks = self.tracker.update(f.targets, dt)
+        if suppressed_centers:
+            self._prune_static_tracks(suppressed_centers)
+            tracks = list(self.tracker.tracks)
         events = self.alarm.evaluate(tracks, self.caps)
         if self.forwarder.enabled:
             self.forwarder.send(f, tracks)
-        if self.store is not None and self.store.session_id is not None:
-            self.store.record_tracks(time.time(), tracks)
+        with self._lock:
+            store = self.store
+            archive = self.archive
+        if store is not None and store.session_id is not None and not self._stop.is_set():
+            store.record_tracks(time.time(), tracks)
             for ev in events:
-                self.store.record_event(ev.level, "alarm", ev.message,
-                                        rule_id=ev.rule_id, active=ev.active, tid=ev.tid)
-        if self.archive is not None and f.has_scan:
-            self.archive.append(f)
+                store.record_event(ev.level, "alarm", ev.message,
+                                   rule_id=ev.rule_id, active=ev.active, tid=ev.tid)
+        if archive is not None and f.has_scan and not self._stop.is_set():
+            archive.append(f)
 
         cpa_res = cpa.evaluate(tracks, 0.0, 0.0)
         self.frames += 1
@@ -188,44 +236,75 @@ class RadarEngineRuntime:
             return dict(self._latest_snapshot)
 
     def start(self, on_frame: Callable[[RadarFrame], None] | None = None) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        if not self.caps.name:
-            self.open()
-        self._stop.clear()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            if not self.caps.name:
+                self.open()
+            self._stop.clear()
 
-        def _loop() -> None:
-            while not self._stop.is_set():
-                try:
-                    f = self.step()
-                    if f is not None and on_frame is not None:
-                        on_frame(f)
-                except Exception as exc:
-                    self.errors += 1
-                    self.last_error = f"{type(exc).__name__}: {exc}"
-                    LOG.warning("Headless step error: %s", self.last_error)
-                    time.sleep(0.05)
+            def _loop() -> None:
+                while not self._stop.is_set():
+                    try:
+                        f = self.step()
+                        if f is not None and on_frame is not None:
+                            on_frame(f)
+                    except Exception as exc:
+                        self.errors += 1
+                        self.last_error = f"{type(exc).__name__}: {exc}"
+                        LOG.warning("Headless step error: %s", self.last_error)
+                        time.sleep(0.05)
 
-        self._thread = threading.Thread(target=_loop, name="lookout-runtime", daemon=True)
-        self._thread.start()
+            self._thread = threading.Thread(target=_loop, name="lookout-runtime", daemon=True)
+            self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
+        with self._lock:
+            th = self._thread
             self._thread = None
+        if th is not None and th is not threading.current_thread():
+            try:
+                th.join(timeout=2.0)
+            except Exception as exc:
+                LOG.warning("Runtime thread join error: %s", exc)
+            if th.is_alive():
+                LOG.warning("Runtime thread did not exit within timeout")
+
         try:
             self.driver.close()
-        except Exception:
-            pass
-        self.forwarder.stop()
-        if self.archive is not None:
-            if self.store is not None and self.store.session_id is not None:
-                self.store.attach_archive(self.store.session_id, self.archive)
-            self.archive.close()
+        except Exception as exc:
+            LOG.warning("Runtime driver.close failed: %s", exc)
+
+        try:
+            self.forwarder.stop()
+        except Exception as exc:
+            LOG.warning("Runtime forwarder.stop failed: %s", exc)
+
+        with self._lock:
+            archive = self.archive
             self.archive = None
-        if self.store is not None:
-            if self.store.session_id is not None:
-                self.store.end_session("headless退出")
-            self.store.close()
+            store = self.store
             self.store = None
+
+        if archive is not None:
+            if store is not None and store.session_id is not None:
+                try:
+                    store.attach_archive(store.session_id, archive)
+                except Exception as exc:
+                    LOG.warning("Runtime store.attach_archive failed: %s", exc)
+            try:
+                archive.close()
+            except Exception as exc:
+                LOG.warning("Runtime archive.close failed: %s", exc)
+
+        if store is not None:
+            if store.session_id is not None:
+                try:
+                    store.end_session("headless退出")
+                except Exception as exc:
+                    LOG.warning("Runtime store.end_session failed: %s", exc)
+            try:
+                store.close()
+            except Exception as exc:
+                LOG.warning("Runtime store.close failed: %s", exc)
