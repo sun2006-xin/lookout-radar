@@ -512,7 +512,7 @@ class HardwareSimServer:
                 continue
             dt = _clamp(now - last_mono, 0.0, 0.25)
             last_mono = now
-            next_tx = max(now, next_tx + interval)
+            next_tx = (now + interval) if (now - next_tx > interval * 2.0) else (next_tx + interval)
             self._step_and_emit(dt)
 
     def _poll_io(self, timeout_s: float) -> None:
