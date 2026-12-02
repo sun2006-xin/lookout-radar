@@ -217,34 +217,39 @@ def bench_high_throughput_ui(
         for i in range(n_targets)
     ]
 
-    ppi = PPIWidget()
-    ppi.resize(520, 520)
-    ppi.set_capabilities(caps)
-
-    bs = BScopeWidget()
-    bs.resize(520, 260)
-    bs.set_capabilities(caps)
-
+    ppi: PPIWidget | None = None
+    bs: BScopeWidget | None = None
     ts_box = [1.0]
-
-    def step_ppi() -> None:
-        ts_box[0] += 0.05
-        fr = RadarFrame(timestamp=ts_box[0], scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
-        ppi.push_frame(fr, tracks)
-        ppi.grab()
-
-    def step_bscope() -> None:
-        ts_box[0] += 0.05
-        fr = RadarFrame(timestamp=ts_box[0], scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
-        bs.push_frame(fr, tracks)
-        bs.grab()
-
     try:
+        ppi = PPIWidget()
+        ppi.resize(520, 520)
+        ppi.set_capabilities(caps)
+
+        bs = BScopeWidget()
+        bs.resize(520, 260)
+        bs.set_capabilities(caps)
+
+        def step_ppi() -> None:
+            ts_box[0] += 0.05
+            fr = RadarFrame(timestamp=ts_box[0], scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
+            ppi.push_frame(fr, tracks)
+            ppi.grab()
+
+        def step_bscope() -> None:
+            ts_box[0] += 0.05
+            fr = RadarFrame(timestamp=ts_box[0], scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
+            bs.push_frame(fr, tracks)
+            bs.grab()
+
         ppi_ms = timeit(step_ppi, n=25, warmup=3)
         bs_ms = timeit(step_bscope, n=25, warmup=3)
     finally:
-        ppi.close()
-        bs.close()
+        for w in (ppi, bs):
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
 
     return [
         (f"PPI 千点渲染（{n_targets}目标 + {n_az}×{n_rng}）", ppi_ms),

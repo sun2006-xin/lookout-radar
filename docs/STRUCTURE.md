@@ -1,8 +1,8 @@
 # 项目文件具体解释
 
 > 一个文件只干一件事。想定位模块职责或改动入口可先查下表。
-> 源码 34 489 行（约 34 500 行） / 96 个 Python 文件 / 69 组核心单元测试（不含依赖与打包产物）。
-> 产品名「瞭望 Lookout」，Python 包名 `radarscope`，版本号见 `radarscope/version.py`（当前 `1.4.0`）。
+> 源码 34 588 行（约 34 600 行） / 96 个 Python 文件 / 70 组核心单元测试（不含依赖与打包产物）。
+> 产品名「瞭望 Lookout」，Python 包名 `radarscope`，版本号见 `radarscope/version.py`（当前 `2.0.0`）。
 >
 > 配套：[ARCHITECTURE.md](ARCHITECTURE.md) 架构与数据契约 · [ROADMAP.md](ROADMAP.md) 开发路线图（含 Stage 1~3 软件线落地与硬件门禁）。
 
@@ -32,7 +32,7 @@
 | `data/` | 运行时生成，**不进版本库**：见下表 |
 | `plugins/` | 用户插件目录，丢 `.py` 即生效 |
 | `tools/` | 开发/仿真/基准/检查工具（11 个 Python 脚本 + `web_viewer.html` + `requirements-dev.txt`，下面单列） |
-| `tests/` | `test_core.py`（69 组测试）+ `fixtures/`（`manifest.json` 登记 9 份回归夹具 + `mcu_servo_backlash_sample.bin` 与 `README.md`） |
+| `tests/` | `test_core.py`（70 组测试）+ `fixtures/`（`manifest.json` 登记 9 份回归夹具 + `mcu_servo_backlash_sample.bin` 与 `README.md`） |
 | `docs/` | 全部文档（下面单列） |
 | `installer/` | `radarscope.iss` 安装包脚本与 `Lookout.spec` 构建配置 |
 | `firmware/` | `hc_sr04_servo.ino`，HC-SR04 + 舵机扫描的 Arduino 示例 |
@@ -126,6 +126,7 @@
 
 | 文件 | 具体职责 | 关键入口 / 改动注意 |
 |---|---|---|
+| `__init__.py` | `radarscope.ui` 包导出入口（导出 `MainWindow`） | 保持轻量，禁止在此引入串口或二进制解包逻辑 |
 | `mainwindow.py` | 编排：工具栏、菜单、页签、帧分发、主题应用、双向锁定与状态遥测 | 继承四个控制器 mixin。**新功能优先放进 `controllers.py` 或 `scene_controller.py`**，别让这里再膨胀 |
 | `controllers.py` | 三个 mixin + `ReaderThread` + `PRESET_ENDPOINTS` + `ALARM_STYLE*` 常量 | `ConnectionController`（连接/重连/回放/`hardware_sim` 子进程管理）、`ExportController`（转发/录像/HTML·ROS·MCAP导出）、`AlarmBarController`（告警条/规则/防区自动起批）；`ReaderThread` 透传 `calib`/`pose`/`world_frame`/`gain`/`stc`/`ftc` |
 | `scene_controller.py` | `SceneAndMapController` mixin | 管理场景预设/模拟器热切换（`rotating`/`staring`/`rhi_3d`）、电子战模式直连自启、非模态模拟电子站联动、GIS 底图、陆地掩膜与 AIS 对话框 |
@@ -173,7 +174,7 @@
 
 | 文件 | 具体职责 |
 |---|---|
-| `check.py` | **提交前必跑**：编译 + 69 组单元测试 + 链路自检 + 9 份录制夹具回归，判据与 CI 一致 |
+| `check.py` | **提交前必跑**：编译 + 70 组单元测试 + 链路自检 + 9 份录制夹具回归，判据与 CI 一致 |
 | `hardware_sim.py` | **独立外部虚拟硬件与场景发包台**（零 PyQt5）：支持 TCP / UDP / Serial 与 `--replay` 分片回放；覆盖 `ti_mmwave / ld2450 / ld19 / mcu_servo / mcu_car / marine_spoke / asterix_cat048 / adsb_beast / ew_deception` 九协议；内置静态杂波、多目标、小车运动、舵机反向 `backlash`、双站共享时钟 `world_t0` 欺骗假目标注入与下行命令处理 |
 | `eval_sil.py` | **全链路 SIL 真端口闭环考核门禁**：`HardwareSimServer <-> TCP Socket <-> RadarEngineRuntime / FusionEngine` 实测 9 套单站协议与 `ew_deception` 双 TCP 异步外推 + 交叉抗欺骗 OSPA / GOSPA Markdown 汇总 |
 | `eval_tracker.py` | 基于 `core/metrics.py` 对比 `alpha_beta` / `kalman3d` / `imm3d` / 马氏门限的 GOSPA / OSPA 量化基准 |
@@ -194,7 +195,7 @@
 
 ## `tests/` —— 测试即规格
 
-`tests/test_core.py` 共 **69 组**，不依赖 pytest，直接 `python tests/test_core.py`。
+`tests/test_core.py` 共 **70 组**，不依赖 pytest，直接 `python tests/test_core.py`。
 **不打桩、不 mock**：直接跑真实算法、真实 SQLite 与本地真实 TCP/UDP Socket。
 
 | 组 | 盯的是什么 |
@@ -224,7 +225,7 @@
 | 双向控制与移动标定（第 59~60 组） | TI TLV 1020/2/1011/1012 + 双向 `set_control()`、`SweepCalib` 往返角回差、Body/World 稳态切换与 `compensate_ego_doppler()` 自速补偿 |
 | 工程显控联动（第 61~63 组） | `LinkConsoleWidget` 控制台集成、工程级 B-Scope 与 dBFS/CFAR 包络 A-Scope、PPI 物理余晖 / True-Relative 尾迹 / 防区自动起批 / 载体稳态与 `apply_video_conditioning()` 物理 STC/FTC |
 | SIL 真端口闭环（第 64~65 组） | `HardwareSimServer <-> TCP Socket <-> RadarEngineRuntime` 全链路闭环 OSPA/GOSPA 门禁（`ti_mmwave` / `mcu_servo` 回差对照 / `mcu_car` 自速补偿）、M1~M6 最终加固（65） |
-| Stage 3 跨行业软件扩展（第 66~69 组） | `auto_acquire` 防区自动起批与多站异步时间外推（66）、Navico BR24/4G `marine_spoke` 协议与 SIL（67）、ASTERIX CAT 048 高位 FRN + ADS-B Beast 30005 闭环（68）、外部双 TCP 异步电子战欺骗 SIL（`deception_recall=1.0`）与 `2000` 目标高通量 PPI/BScope 渲染基准（69） |
+| Stage 3 跨行业软件扩展（第 66~70 组） | `auto_acquire` 防区自动起批与多站异步时间外推（66）、Navico BR24/4G `marine_spoke` 协议与 SIL（67）、ASTERIX CAT 048 高位 FRN + ADS-B Beast 30005 闭环（68）、外部双 TCP 异步电子战欺骗 SIL（`deception_recall=1.0`、`deception_fp=0`）与 `2000` 目标高通量 PPI/BScope 渲染基准（69）、全仓 AST 分层门禁：`core/` 零 `PyQt5` 与 `ui/` 零 `serial`/`struct.unpack`（70） |
 
 **`tests/fixtures/` 夹具清单：**
 - `manifest.json` 登记 **9 份**自动回归夹具：`ld19_sample.bin`（521 B）、`ld2450_sample.bin`（157 B）、`ld2410_sample.bin`（215 B）、`ultrasonic_sample.bin`（76 B）、`sim_sample.rad`（91 060 B）、`ti_tlv_1020_sample.bin`（440 B，含 `require_scan` 与 `require_3d` 强断言）、`navico_spoke_sample.bin`（13 890 B，含 `require_scan`）、`asterix_cat048_full.bin`（582 B，含 `require_3d`）与 `adsb_beast_sample.bin`（1 289 B，含 `require_3d`）；
@@ -252,7 +253,7 @@
 | 项 | 状态 | 详见 |
 |---|---|---|
 | Stage 1~2 嵌入式/MCU 协议闭环、工程显控与 SIL 真端口 OSPA 门禁 | 已完成（65 组基础/M1~M6 单测 + `eval_sil.py` 闭环达标） | [ROADMAP.md](ROADMAP.md) 第 0 节 |
-| Stage 3 跨行业软件扩展（商用航海 Navico Spoke、空管全量 ASTERIX/Beast 30005、防区自动起批/多站异步外推/外部欺骗 SIL 与千点 UI 基准） | 软件线已完成（第 66~69 组单测 + 9 份夹具 + `eval_sil.py` / `bench.py` 实测达标） | [ROADMAP.md](ROADMAP.md) 第 4.8 节 |
+| Stage 3 跨行业软件扩展（商用航海 Navico Spoke、空管全量 ASTERIX/Beast 30005、防区自动起批/多站异步外推/外部欺骗 SIL 与千点 UI 基准） | 软件线已完成（第 66~70 组单测 + 9 份夹具 + `eval_sil.py` / `bench.py` 实测达标） | [ROADMAP.md](ROADMAP.md) 第 4.8 节 |
 | 实体外设实机录制（`A1~A4`：LD19 / LD2450 / LD2410 / BLE / 真实多站组网）与原始 ADC → FFT（`B4`：IWR6843 + DCA1000） | 需真实硬件到位并录得 `&record` 真包夹具后解冻 | [ROADMAP.md](ROADMAP.md) 阶段 A / B4 / 4.8 |
 
 ---

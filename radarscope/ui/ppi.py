@@ -921,7 +921,7 @@ class PPIWidget(QWidget):
         sym_pen_cache: dict[tuple[int, int, int], QPen] = {}
         txt_pen_cache: dict[tuple[int, int, int], QPen] = {}
         batch_lines: dict[tuple[int, int, int], list[QLineF]] = {}
-        batch_ellipses: list[tuple[tuple[int, int, int], float, float, float]] = []
+        batch_ellipses: list[tuple[tuple[int, int, int], float, float, float, bool]] = []
 
         bg_rgb = pal["bg"]
         shadow_pen = QPen(QColor(bg_rgb[0], bg_rgb[1], bg_rgb[2], 200))
@@ -960,7 +960,7 @@ class PPIWidget(QWidget):
 
             if getattr(t, "tentative", False):
                 if dense_mode:
-                    batch_ellipses.append(((150, 162, 178), x, y, 4.0))
+                    batch_ellipses.append((pal["dim"], x, y, 4.0, True))
                 else:
                     p.setBrush(Qt.NoBrush)
                     p.setPen(tentative_pen)
@@ -1027,7 +1027,7 @@ class PPIWidget(QWidget):
 
             if dense_mode and not t.locked:
                 if t.cls == "友":
-                    batch_ellipses.append((rgb, x, y, 4.4))
+                    batch_ellipses.append((rgb, x, y, 4.4, False))
                 else:
                     lines = batch_lines.get(rgb)
                     if lines is None:
@@ -1102,8 +1102,8 @@ class PPIWidget(QWidget):
             for rgb, lines in batch_lines.items():
                 p.setPen(_sym_pen(rgb))
                 p.drawLines(lines)
-            for rgb, ex, ey, er in batch_ellipses:
-                p.setPen(tentative_pen if rgb == (150, 162, 178) else _sym_pen(rgb))
+            for rgb, ex, ey, er, is_tentative in batch_ellipses:
+                p.setPen(tentative_pen if is_tentative else _sym_pen(rgb))
                 p.drawEllipse(QPointF(ex, ey), er, er)
 
     # ------------------------------------------------------------------ #

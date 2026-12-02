@@ -1,6 +1,6 @@
 # 开发路线图与未来计划
 
-> 版本：v2.0.0-alpha（核心包版本 `1.4.0`，2026-12-02）· 状态：**v1.4 全软件基座与 Lookout v2.0 Stage 1~2 及 Stage 3 软件扩展线 1~3（商用航海 Navico BR24/4G Spoke、空管 ASTERIX CAT 048 全量 FRN + ADS-B Mode-S Beast 30005、防区自动起批 + 多站异步外推 + 外部双 TCP 电子战欺骗 SIL 与千点 UI 渲染基准）已全部落地并通过 69 组单元测试与 9 份夹具回归；Stage 3 扩展线 4（`A1~A4` 实体外设实机录制 + `B4` 相干 ADC→FFT）继续保持冻结，待真机硬件到位后执行**。
+> 版本：v2.0.0（核心包版本 `2.0.0`，2026-12-02）· 状态：**v1.4 全软件基座与 Lookout v2.0 Stage 1~2 及 Stage 3 软件扩展线 1~3（商用航海 Navico BR24/4G Spoke、空管 ASTERIX CAT 048 全量 FRN + ADS-B Mode-S Beast 30005、防区自动起批 + 多站异步外推 + 外部双 TCP 电子战欺骗 SIL 与千点 UI 渲染基准）已全部落地并通过 70 组单元测试与 9 份夹具回归；Stage 3 扩展线 4（`A1~A4` 实体外设实机录制 + `B4` 相干 ADC→FFT）继续保持冻结，待真机硬件到位后执行**。
 >
 > 配套文档：[ARCHITECTURE.md](ARCHITECTURE.md)（系统分层与数据契约）· [STRUCTURE.md](STRUCTURE.md)（代码文件索引）。
 
@@ -10,8 +10,8 @@
 
 | 项 | 值 |
 |---|---|
-| 产品名 | 瞭望 Lookout（Python 包名 `radarscope`，`version.py` `__version__ = "1.4.0"`） |
-| 源码规模 | 34 489 行（约 34 500 行） / 96 个 Python 文件 / 69 组单元测试 / 30 个已注册驱动 / 9 份 manifest 夹具（另含 `mcu_servo_backlash_sample.bin`） |
+| 产品名 | 瞭望 Lookout（Python 包名 `radarscope`，`version.py` `__version__ = "2.0.0"`） |
+| 源码规模 | 34 588 行（约 34 600 行） / 96 个 Python 文件 / 70 组单元测试 / 30 个已注册驱动 / 9 份 manifest 夹具（另含 `mcu_servo_backlash_sample.bin`） |
 | 主窗口结构 | `ui/mainwindow.py` + `ui/controllers.py` + `ui/scene_controller.py`（四控制器 + Dock 工作区 + `ui/linkconsole.py` 链路控制台） |
 | 打包方式 | `pyinstaller --noconfirm --clean installer/Lookout.spec`（生成 `dist/Lookout/Lookout.exe`） |
 | 开源仓库 | https://github.com/sun2006-xin/lookout-radar （MIT） |
@@ -21,8 +21,8 @@
 **本地开发检查命令**（提交或发版前确保全部通过）：
 
 ```bat
-.venv\Scripts\python.exe tests\test_core.py     :: 69 组单元测试（含真实 TCP/UDP Socket 与 SIL 闭环）
-.venv\Scripts\python.exe tools\check.py         :: 字节码编译 + 69 组单元测试 + 无窗口链路自检 + 9 份夹具回归
+.venv\Scripts\python.exe tests\test_core.py     :: 70 组单元测试（含真实 TCP/UDP Socket、SIL 闭环与 AST 分层门禁）
+.venv\Scripts\python.exe tools\check.py         :: 字节码编译 + 70 组单元测试 + 无窗口链路自检 + 9 份夹具回归
 .venv\Scripts\python.exe tools\eval_sil.py      :: 全链路 TCP Socket SIL 闭环考核（输出 OSPA/GOSPA 与 ew_deception 表）
 .venv\Scripts\python.exe tools\bench.py         :: 算法固定开销与 2000 目标千点 UI 渲染基准
 .venv\Scripts\python.exe main.py --selftest     :: 打包前/后无界面自检（退出码 0）
@@ -32,8 +32,8 @@
 
 ## 1. 阶段 A —— 真机链路（**最高优先级，先做这个**）
 
-> 为什么排第一：软件侧 9 个驱动里 **4 个从没接过真实硬件**。
-> 现在所有"可靠性"结论都建立在模拟器与离线测试上，这是整个项目最大的未知数。
+> 为什么排第一：v1.0 早期立项时 9 个驱动里有 **4 个从没接过真实硬件**；截至 v2.0.0 全仓已扩充至 **30 个已注册驱动 ID**，但 `ldlidar / ld2450 / ld2410 / ble` 及真实多站组网（`A1~A4`）仍尚未接入实体设备。
+> 现在所有"可靠性"结论都建立在模拟器、SIL 端口闭环与录制夹具上，这是整个项目最大的未知数。
 > 继续加界面功能的边际收益远低于把真机跑通。
 
 ### A1 · LD19 / LD06 旋转激光雷达联调 `难度 ★★★ 硬件`
@@ -177,7 +177,7 @@
 | E6 | 离线 MBTiles 海图、NMEA 本船定位与陆地掩膜 | `[x]` 已完成 | `core/maptiles.py` 支持离线 `.mbtiles` 读取、`core/nmea_nav.py` 解析 `$GPGGA/$GNRMC/$HEHDT/$RARSD` 同步本船位置航向、`core/pipeline.LandMask` 基于水陆颜色先验/扇区抑制陆地静止杂波 |
 | E7 | 3D 俯仰 RHI 显示（Distance-Height） | `[x]` 已完成 | 新增 `ui/rhiscope.py` 距离-高度剖面控件（仰角射线/高度滤除/3D 航迹）、扩展 `model.py`（`Target.z`/`RadarFrame.rhi`）与模拟器 `rhi_3d` 模式 |
 | E8 | 机器人与遥测标准协议互通（ROS / Foxglove） | `[x]` 已完成 | 新增 `core/ros_export.py`（`LaserScan`/`PointCloud2` JSON 与标准二进制 `.mcap` v0 封装）、主菜单导出与 `tools/ws_bridge.py --ros` 桥接 |
-| E9 | 常用消费/工业雷达零代码模板扩充 | `[x]` 已完成 | `core/custom_proto.py` 扩充至 **7 套开箱预设**：新增极坐标 `$SCAN`、北醒 TF 系列 9B 帧（`59 59`）、77G CAN-UDP 浮点帧与 Modbus-RTU 帧，并补全 `binary_point` 解析 |
+| E9 | 常用消费/工业雷达零代码模板扩充 | `[x]` 已完成 | 历史期 `core/custom_proto.py` 扩充至 7 套开箱预设（极坐标 `$SCAN`、北醒 TF 系列 9B 帧 `59 59`、77G CAN-UDP 与 Modbus-RTU，补全 `binary_point`），现已在 Stage 1 进一步扩充至 **11 套开箱预设**（`30` 个已注册驱动 ID 之一） |
 
 ---
 
@@ -228,7 +228,7 @@ Lookout v2.0 采用严格递进的三层架构演进路线，确保所有协议�
 |---|---|---|
 | `ui/bscope.py` & `ui/ascope.py` 工程显控 | `[x]` 已落地 | 新增工程级 `BScopeWidget`（方位 `-180°..+180°` / 扇区 × 斜距近下远上栅格、纯目标流切换纯航迹叠加、悬停游标）；升级 `AScopeWidget` 支持线性 / `-60~0 dBFS` 对数刻度右键切换、`cfar_envelope` 动态门限包络叠加与距离门游标读数 |
 | `core/pipeline.py` & `ui/ppi.py` 物理调理与余晖 | `[x]` 已落地 | 新增 `apply_video_conditioning()`（物理 `gain`/`stc`/`ftc` 视频调理，防重入与双倍衰减）；`PPIWidget` 支持物理时间常数余晖 `set_persistence_seconds()`、`true`/`relative` 双模式尾迹 `set_trail_mode()`、防区自动起批 `set_auto_acquire_zones()` 与载体位姿轨迹 `set_carrier_state()` |
-| `tools/eval_sil.py` 真端口 SIL OSPA 闭环 | `[x]` 已落地 | 打通 `HardwareSimServer <-> TCP Socket <-> RadarEngineRuntime` 全链路考核（`c=10 m`）：实测 `ti_mmwave` 稳态 OSPA `0.001 m`、`ld2450` 稳态 OSPA `0.001 m`、`mcu_servo`（`backlash=6°`）开启 `SweepCalib` 后稳态 OSPA 由 `7.547 m` 降至 `0.127 m`（3 航迹收敛并抑制静态墙体杂波）、`mcu_car`（`1 m/s`）稳态 OSPA `0.177 m` |
+| `tools/eval_sil.py` 真端口 SIL OSPA 闭环 | `[x]` 已落地 | 打通 `HardwareSimServer <-> TCP Socket <-> RadarEngineRuntime` 全链路考核（`c=10 m`）：实测 `ti_mmwave` 稳态 OSPA `0.001 m`、`ld2450` 稳态 OSPA `0.001 m`、`mcu_servo`（`backlash=6°`）开启 `SweepCalib` 后稳态 OSPA 由 `7.547 m` 降至 `0.131 m`（3 航迹收敛并抑制静态墙体杂波）、`mcu_car`（`1 m/s`）稳态 OSPA `0.186 m` |
 
 ### 已落地与门禁状态：Stage 3（M3）跨行业「三件套」扩展线
 
@@ -236,9 +236,9 @@ Lookout v2.0 采用严格递进的三层架构演进路线，确保所有协议�
 
 | Stage 3 扩展线 | 状态 | 真实落地与实测数据 / 仍待真机项 |
 |---|---|---|
-| **1. 商用航海 / 岸基扫描线** | `[x]` 软件线已落地 | 新增 `drivers/marine_spoke.py`（`marine_spoke`，支持 Navico BR24/4G 8B FrameHeader + 24B SpokeHeader + 4-bit nibble 解码、滑窗重同步与 `0xC1` 量程/发射/增益控制）；`wire_encoders.py` + `hardware_sim.py` 补全 `marine_spoke` TCP/UDP 双向发包；纳入 `navico_spoke_sample.bin` 夹具（`require_scan=true`）；`eval_sil.py` 实测 `marine_spoke` 稳态 OSPA **`0.283 m`**、3 条船只航迹稳定收敛 |
-| **2. 空管 / 低空全量标准** | `[x]` 软件线已落地 | 扩展 `drivers/asterix.py`（CAT 048 高位 FRN `I048/220` ICAO、`I048/240` 6-bit 呼号、`I048/161` 航迹号、`I048/200` 地速航向与未知高位 FRN 截断防护）与 `drivers/adsb.py`（Mode-S Beast `0x1A` 字节转义解封 + DF17 CRC24 `0x1FFF409` + 奇偶 CPR→WGS84→ENU）；纳入 `asterix_cat048_full.bin` 与 `adsb_beast_sample.bin` 夹具（`require_3d=true`）；`eval_sil.py` 实测 `asterix_cat048` 稳态 OSPA **`0.887 m`**、`adsb_beast` 稳态 OSPA **`0.826 m`**（均为 3 航迹） |
-| **3. 企业级高通量与多站冗余** | `[x]` 软件线已落地 | ① `alarm.py` / `tracker.py` / `runtime.py` / `zonesdialog.py` 打通 `auto_acquire` 防区自动起批单帧确认闭环；② `core/fusion.py` 实现 `FusionEngine(async_extrapolate=True)` 异步恒速时间外推（点级 `poll()` 与航迹级 `fuse_tracks()`）；③ `eval_sil.run_ew_deception_sil` 经真实双 TCP Socket（Station-A `4Hz` 含 DRFM 欺骗假目标 vs Station-B `18Hz` 纯真目标）实测异步融合误差 **`0.286 m`**（`< 1.0 m`）、单站欺骗召回率 **`1.000`**（`24/24`）；④ `ui/ppi.py` 与 `ui/bscope.py` 完成千点批量 `QLineF` 绘制与画笔缓存优化，`tools/bench.py` 无头实测 `2000` 目标 + `360×256` 矩阵下 `PPIWidget` **`13.35 ms/帧`**、`BScopeWidget` **`12.07 ms/帧`**（均 `< 35 ms` 预算；注：千点规模下批量矢量优化已满足实时帧率，未引入 PyOpenGL 重依赖） |
+| **1. 商用航海 / 岸基扫描线** | `[x]` 软件线已落地 | 新增 `drivers/marine_spoke.py`（`marine_spoke`，支持 Navico BR24/4G 8B FrameHeader + 24B SpokeHeader + 4-bit nibble 解码、滑窗重同步与 `0xC1` 量程/发射/增益控制）；`wire_encoders.py` + `hardware_sim.py` 补全 `marine_spoke` TCP/UDP 双向发包；纳入 `navico_spoke_sample.bin` 夹具（`require_scan=true`）；`eval_sil.py` 实测 `marine_spoke` 稳态 OSPA **`0.328 m`**、3 条船只航迹稳定收敛 |
+| **2. 空管 / 低空全量标准** | `[x]` 软件线已落地 | 扩展 `drivers/asterix.py`（CAT 048 高位 FRN `I048/220` ICAO、`I048/240` 6-bit 呼号、`I048/161` 航迹号、`I048/200` 地速航向与未知高位 FRN 截断防护）与 `drivers/adsb.py`（Mode-S Beast `0x1A` 字节转义解封 + DF17 CRC24 `0x1FFF409` + 奇偶 CPR→WGS84→ENU）；纳入 `asterix_cat048_full.bin` 与 `adsb_beast_sample.bin` 夹具（`require_3d=true`）；`eval_sil.py` 实测 `asterix_cat048` 稳态 OSPA **`0.858 m`**、`adsb_beast` 稳态 OSPA **`0.775 m`**（均为 3 航迹） |
+| **3. 企业级高通量与多站冗余** | `[x]` 软件线已落地 | ① `alarm.py` / `tracker.py` / `runtime.py` / `zonesdialog.py` 打通 `auto_acquire` 防区自动起批单帧确认闭环；② `core/fusion.py` 实现 `FusionEngine(async_extrapolate=True)` 异步恒速时间外推（点级 `poll()` 与航迹级 `fuse_tracks()`）；③ `eval_sil.run_ew_deception_sil` 经真实双 TCP Socket（Station-A `4Hz` 含 DRFM 欺骗假目标 vs Station-B `18Hz` 纯真目标）实测异步融合误差 **`0.240 m`**（`< 1.0 m`）、单站欺骗召回率 **`1.000`**、精准率 **`1.000`**（误报 **`0`**）；④ `ui/ppi.py` 与 `ui/bscope.py` 完成千点批量 `QLineF` 绘制与画笔缓存优化，`tools/bench.py` 无头实测 `2000` 目标 + `360×256` 矩阵下 `PPIWidget` **`13.35 ms/帧`**、`BScopeWidget` **`11.81 ms/帧`**（均 `< 35 ms` 预算；注：千点规模下批量矢量优化已满足实时帧率，未引入 PyOpenGL 重依赖） |
 | **4. 实体硬件实机录制（`A1~A4` + `B4`）** | `[ ]` **待真机继续冻结** | `A1`（LD19/LD06）、`A2`（LD2450/LD2410）、`A3`（BLE `bleak`）、`A4`（真实 ≥2 站实体组网）、`B4`（相干 ADC→FFT：`core/dsp.py` + `drivers/rawadc.py`）继续保持冻结，须待对应实体硬件（含 IWR6843 + DCA1000 等采集卡）到位并录得 `&record` 真实 `.bin` 夹具后解冻 |
 
 ---
@@ -256,15 +256,15 @@ Lookout v2.0 采用严格递进的三层架构演进路线，确保所有协议�
 
 ## 6. 建议的演进顺序
 
-> **当前进度（2026-12-02，v2.0 Stage 1~2 & Stage 3 软件扩展线 1~3 已落地）**：v1.4 全软件主线、Lookout v2.0 Stage 1~2 与 Stage 3 软件扩展线 1~3 已全部通过 **69 组**单元测试与 **9 份**夹具回归（另含 `mcu_servo_backlash_sample.bin`）；Stage 3 扩展线 4（实体外设 `A1~A4` + 相干 `B4`）继续受「三件套」硬件门禁约束：
+> **当前进度（2026-12-02，v2.0.0 Stage 1~2 & Stage 3 软件扩展线 1~3 已落地）**：v1.4 全软件主线、Lookout v2.0 Stage 1~2 与 Stage 3 软件扩展线 1~3 已全部通过 **70 组**单元测试与 **9 份**夹具回归（另含 `mcu_servo_backlash_sample.bin`）；Stage 3 扩展线 4（实体外设 `A1~A4` + 相干 `B4`）继续受「三件套」硬件门禁约束：
 
 ```
 已落地：v1.4 基座 ──▶ Stage 1（嵌入式/MCU 闭环）──▶ Stage 2（工程显控 & SIL 闭环）
                                                           │
    ┌──────────────────────────────────────────────────────┘
-   ├── [x] 扩展线 1：商用航海 / 岸基扫描线（Navico BR24/4G Spoke + 0xC1 下行 + SIL OSPA 0.283m）
-   ├── [x] 扩展线 2：空管 / 低空全量标准（ASTERIX CAT 048 全 FRN + Beast 30005 + SIL OSPA 0.887m / 0.826m）
-   ├── [x] 扩展线 3：企业级高通量与多站冗余（auto_acquire + 异步外推 + 双 TCP 欺骗 SIL 0.286m/召回 1.000 + 千点 UI < 14ms）
+   ├── [x] 扩展线 1：商用航海 / 岸基扫描线（Navico BR24/4G Spoke + 0xC1 下行 + SIL OSPA 0.328m）
+   ├── [x] 扩展线 2：空管 / 低空全量标准（ASTERIX CAT 048 全 FRN + Beast 30005 + SIL OSPA 0.858m / 0.775m）
+   ├── [x] 扩展线 3：企业级高通量与多站冗余（auto_acquire + 异步外推 + 双 TCP 欺骗 SIL 0.240m/召回 1.000/误报 0 + 千点 UI < 14ms）
    └── [ ] 扩展线 4：实体硬件实机录制（A1 → A2 → A3 → A4 实机真包 → B4 IWR6843+DCA1000 ADC→FFT，待真机）
 ```
 

@@ -217,9 +217,6 @@ def run_ew_deception_sil(
         deception_targets=[],
         world_t0=t0,
     )
-    srv_a.start()
-    srv_b.start()
-
     eng = FusionEngine(
         n_az=360,
         n_rng=200,
@@ -237,13 +234,21 @@ def run_ew_deception_sil(
     fns: list[int] = []
     dec_hits = 0
     dec_total = 0
+    dec_tp = 0
+    dec_fp = 0
     last_real_count = 0
+    bad_frames = 0
+    opened_drivers: list[object] = []
 
     try:
+        srv_a.start()
+        srv_b.start()
         ep_a = f"tcp://127.0.0.1:{srv_a.bound_port}"
         ep_b = f"tcp://127.0.0.1:{srv_b.bound_port}"
         drv_a = get_driver("ti_mmwave")()
+        opened_drivers.append(drv_a)
         drv_b = get_driver("ti_mmwave")()
+        opened_drivers.append(drv_b)
         drv_a.open(endpoint=ep_a)
         drv_b.open(endpoint=ep_b)
         eng.attach(
@@ -299,6 +304,14 @@ def run_ew_deception_sil(
                     for dx, dy in dec_pts
                 ):
                     dec_hits += 1
+            for dx, dy in dec_pts:
+                if any(
+                    math.hypot(float(dx) - float(dtgt["x"]), float(dy) - float(dtgt["y"])) <= 1.5
+                    for dtgt in dec_truth
+                ):
+                    dec_tp += 1
+                else:
+                    dec_fp += 1
 
             real_fused = [t for t in frame.targets if getattr(t, "views", 1) >= 2]
             last_real_count = len(real_fused)
@@ -315,6 +328,11 @@ def run_ew_deception_sil(
             eng.detach_all()
         except Exception as exc:
             LOG.warning("EW deception engine detach failed: %s", exc)
+        for drv in opened_drivers:
+            try:
+                drv.close()
+            except Exception as exc:
+                LOG.warning("EW deception driver close failed: %s", exc)
         for srv in (srv_a, srv_b):
             try:
                 srv.stop()
@@ -324,6 +342,11 @@ def run_ew_deception_sil(
     mean_err = float(sum(fusion_errs) / len(fusion_errs)) if fusion_errs else float(_OSPA_CUTOFF_M)
     mean_gospa = float(sum(gospas) / len(gospas)) if gospas else float(_OSPA_CUTOFF_M)
     dec_recall = float(dec_hits / dec_total) if dec_total > 0 else 0.0
+    dec_precision = (
+        float(dec_tp / (dec_tp + dec_fp))
+        if (dec_tp + dec_fp) > 0
+        else (1.0 if dec_total == 0 else 0.0)
+    )
     return {
         "protocol": "ew_deception",
         "frames": len(fusion_errs),
@@ -331,6 +354,8 @@ def run_ew_deception_sil(
         "mean_fusion_err": mean_err,
         "mean_gospa": mean_gospa,
         "deception_recall": dec_recall,
+        "deception_precision": dec_precision,
+        "deception_fp": int(dec_fp),
         "dec_hits": int(dec_hits),
         "dec_total": int(dec_total),
         "fp": int(sum(fps)),
@@ -379,12 +404,13 @@ def main(argv: list[str] | None = None) -> int:
 
     ew_res = run_ew_deception_sil(duration_s=args.duration if args.duration is not None else 1.6)
     print()
-    print("| 多站异步抗欺骗场景 | 融合帧数 | 错帧 | 异步融合误差(m) | GOSPA | 欺骗召回率 | 实目标数 |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
+    print("| 多站异步抗欺骗场景 | 融合帧数 | 错帧 | 异步融合误差(m) | GOSPA | 欺骗召回率 | 欺骗精准率 | 欺骗误报 | 实目标数 |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     print(
         f"| ew_deception (双TCP异步+DRFM) | {ew_res['frames']} | {ew_res['bad_frames']} | "
         f"{ew_res['mean_fusion_err']:.3f} | {ew_res['mean_gospa']:.3f} | "
-        f"{ew_res['deception_recall']:.3f} | {ew_res['tracks_final']} |"
+        f"{ew_res['deception_recall']:.3f} | {ew_res['deception_precision']:.3f} | "
+        f"{ew_res['deception_fp']} | {ew_res['tracks_final']} |"
     )
     return 0
 

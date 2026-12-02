@@ -979,15 +979,21 @@ def test_report_export() -> None:
 
 def test_i18n_and_version() -> None:
     """D3/D4 i18n 与版本号对比。"""
+    import re
     from radarscope.core.i18n import set_lang, tr
-    from radarscope.version import is_newer
+    from radarscope.version import __version__, is_newer
 
     set_lang("en")
     assert tr("设置(&S)") == "Settings(&S)"
     set_lang("zh")
     assert tr("设置(&S)") == "设置(&S)"
     assert is_newer("v1.2.0", "1.1.0") and not is_newer("1.1.0", "1.1.0")
-    ok("国际化与版本探测 (D3/D4)：中英文切换与版本比对")
+    assert __version__ == "2.0.0", f"核心包版本应为 2.0.0，实际 {__version__!r}"
+    iss_path = Path(__file__).resolve().parents[1] / "installer" / "radarscope.iss"
+    iss_src = iss_path.read_text(encoding="utf-8")
+    m = re.search(r'#define\s+AppVer\s+"([^"]+)"', iss_src)
+    assert m is not None and m.group(1) == __version__, f"installer/radarscope.iss AppVer 与 version.py 不一致: {m.group(1) if m else None!r}"
+    ok("国际化与版本探测 (D3/D4)：中英文切换与 2.0.0 版本对齐")
 
 
 def test_ws_bridge() -> None:
@@ -5358,6 +5364,8 @@ def test_stage3_ew_deception_sil_and_high_throughput() -> None:
     assert res_ew["frames"] >= 15, f"ew_deception 融合帧数不足: {res_ew}"
     assert res_ew["bad_frames"] == 0, f"ew_deception 不应有错帧: {res_ew}"
     assert res_ew["deception_recall"] == 1.0, f"单站 DRFM 欺骗假目标召回未达 1.0: {res_ew}"
+    assert res_ew["deception_fp"] == 0, f"不应将真实共视目标误标为欺骗: {res_ew}"
+    assert res_ew["deception_precision"] == 1.0, f"欺骗判别精准率未达 1.0: {res_ew}"
     assert res_ew["mean_fusion_err"] < 1.0, f"异步外推融合精度超标 (>=1.0m): {res_ew}"
 
     # 3. 2000 目标 + 360x256 矩阵高通量 PPIWidget / BScopeWidget 无头渲染与基准测试
@@ -5379,26 +5387,39 @@ def test_stage3_ew_deception_sil_and_high_throughput() -> None:
             snr=0.75,
             tid=i + 1,
             locked=(i == 0),
+            cls=("友" if i % 5 == 0 else ""),
+            tentative=(i % 7 == 0 and i > 0),
         )
         for i in range(2000)
     ]
     fr = RadarFrame(timestamp=time.monotonic(), scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
 
-    ppi = PPIWidget()
-    ppi.resize(520, 520)
-    ppi.set_capabilities(caps)
-    ppi.push_frame(fr, tracks)
-    img_ppi = ppi.grab().toImage()
-    assert not img_ppi.isNull() and img_ppi.width() > 0
+    ppi: PPIWidget | None = None
+    bs: BScopeWidget | None = None
+    try:
+        ppi = PPIWidget()
+        ppi.resize(520, 520)
+        ppi.set_capabilities(caps)
+        ppi.push_frame(fr, tracks)
+        img_ppi = ppi.grab().toImage()
+        assert not img_ppi.isNull() and img_ppi.width() > 0
 
-    bs = BScopeWidget()
-    bs.resize(520, 260)
-    bs.set_capabilities(caps)
-    bs.push_frame(fr, tracks)
-    img_bs = bs.grab().toImage()
-    assert not img_bs.isNull() and img_bs.width() > 0
-    ppi.close()
-    bs.close()
+        bs = BScopeWidget()
+        bs.resize(520, 260)
+        bs.set_capabilities(caps)
+        bs.push_frame(fr, tracks)
+        img_bs = bs.grab().toImage()
+        assert not img_bs.isNull() and img_bs.width() > 0
+    finally:
+        for w in (ppi, bs):
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
+    ppi_src = (Path(__file__).resolve().parents[1] / "radarscope" / "ui" / "ppi.py").read_text(encoding="utf-8")
+    assert "rgb == (150, 162, 178)" not in ppi_src, "ppi.py 不应依赖魔术 RGB 区分试探航迹"
 
     ui_rows = bench_high_throughput_ui(n_targets=2000, n_az=360, n_rng=256)
     assert len(ui_rows) == 2, f"bench_high_throughput_ui 应返回 PPI 与 BScope 两项耗时: {ui_rows}"
@@ -5406,6 +5427,52 @@ def test_stage3_ew_deception_sil_and_high_throughput() -> None:
         assert math.isfinite(ms) and 0.0 < ms < 35.0, f"千点 UI 渲染耗时超预算 (>=35ms): {label}={ms:.2f}ms"
 
     ok("Stage 3 S3-4：外部多站异步电子战欺骗 SIL 闭环与 2000 目标高通量 UI 基准")
+
+
+def test_architecture_layer_ast_guard() -> None:
+    """全仓 AST 分层门禁：core/ 零 PyQt5，ui/ 零 serial 与 struct.unpack。"""
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    core_files = sorted((root / "radarscope" / "core").rglob("*.py"))
+    ui_files = sorted((root / "radarscope" / "ui").rglob("*.py"))
+    assert len(core_files) >= 32, f"core 文件数异常: {len(core_files)}"
+    assert len(ui_files) >= 30, f"ui 文件数异常: {len(ui_files)}"
+
+    core_violations: list[str] = []
+    for path in core_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "PyQt5" or alias.name.startswith("PyQt5."):
+                        core_violations.append(f"{path.relative_to(root)}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "PyQt5" or mod.startswith("PyQt5."):
+                    core_violations.append(f"{path.relative_to(root)}:{node.lineno} from {mod}")
+    assert not core_violations, f"core/ 禁止导入 PyQt5: {core_violations}"
+
+    ui_violations: list[str] = []
+    for path in ui_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "serial" or alias.name.startswith("serial."):
+                        ui_violations.append(f"{path.relative_to(root)}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "serial" or mod.startswith("serial."):
+                    ui_violations.append(f"{path.relative_to(root)}:{node.lineno} from {mod}")
+                elif mod == "struct" and any(a.name in ("unpack", "unpack_from") for a in node.names):
+                    ui_violations.append(f"{path.relative_to(root)}:{node.lineno} from struct import unpack")
+            elif isinstance(node, ast.Attribute):
+                if isinstance(node.value, ast.Name) and node.value.id == "struct" and node.attr in ("unpack", "unpack_from"):
+                    ui_violations.append(f"{path.relative_to(root)}:{node.lineno} struct.{node.attr}")
+    assert not ui_violations, f"ui/ 禁止出现 serial 或 struct.unpack: {ui_violations}"
+
+    ok("全仓 AST 分层门禁：core/ 零 PyQt5，ui/ 零 serial 与 struct.unpack")
 
 
 def main() -> int:
@@ -5443,7 +5510,8 @@ def main() -> int:
                test_stage3_auto_acquire_and_async_fusion,
                test_stage3_marine_spoke_and_sil,
                test_stage3_asterix_full_and_adsb_beast,
-               test_stage3_ew_deception_sil_and_high_throughput):
+               test_stage3_ew_deception_sil_and_high_throughput,
+               test_architecture_layer_ast_guard):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0
