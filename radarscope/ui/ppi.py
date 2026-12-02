@@ -16,7 +16,7 @@ from math import atan2, cos, degrees, exp, hypot, log, radians, sin, sqrt
 from typing import TYPE_CHECKING, Iterable
 
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QLineF, QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import QMenu, QSizePolicy, QWidget
 
@@ -500,11 +500,17 @@ class PPIWidget(QWidget):
         else:
             cy_w, sy_w = 1.0, 0.0
 
+        pen_base = QPen(QColor(base.red(), base.green(), base.blue(), 90), 1.2)
+        pen_recent = QPen(QColor(base.red(), base.green(), base.blue(), 170), 1.6)
+        dense_trails = len(src_map) > 250
+        p.setBrush(Qt.NoBrush)
+
         for _tid, pts in src_map.items():
             if len(pts) < 2:
                 continue
+            pts_iter = pts if not dense_trails or len(pts) <= 6 else (pts[0], pts[len(pts) // 2], pts[-2], pts[-1])
             poly = QPolygonF()
-            for (px, py) in pts:
+            for (px, py) in pts_iter:
                 if pose is not None:
                     x = px * cy_w + py * sy_w + float(pose.x)
                     y = -px * sy_w + py * cy_w + float(pose.y)
@@ -519,13 +525,12 @@ class PPIWidget(QWidget):
                 poly.append(self._pt(cx, cy, r / rmax * R, atan2(x, y)))
             if poly.size() < 2:
                 continue
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor(base.red(), base.green(), base.blue(), 90), 1.2))
+            p.setPen(pen_base)
             p.drawPolyline(poly)
             # 最近几段再描一遍，做出"越旧越淡"的效果
-            if poly.size() >= 8:
+            if not dense_trails and poly.size() >= 8:
                 recent = QPolygonF([poly.at(i) for i in range(poly.size() - 8, poly.size())])
-                p.setPen(QPen(QColor(base.red(), base.green(), base.blue(), 170), 1.6))
+                p.setPen(pen_recent)
                 p.drawPolyline(recent)
 
     def _draw_carrier_state(self, p: QPainter, cx: float, cy: float, R: float, pal: dict) -> None:
@@ -897,51 +902,93 @@ class PPIWidget(QWidget):
         if not self._tracks:
             return
         caps = self._caps
-        tc = QColor(*pal["target"])
-        lc = QColor(*pal["lock"])
+        tc_rgb = tuple(pal["target"])
+        lc_rgb = tuple(pal["lock"])
         f = mono_font(9)
         p.setFont(f)
         fm = p.fontMetrics()
         span = max(1e-6, caps.range_max - caps.range_min)
+        r_min = caps.range_min
+        px_per_m = R / span
+        dense_mode = len(self._tracks) > 120
+        label_budget = 60 if dense_mode else len(self._tracks)
+        labels_drawn = 0
         placed: list[tuple[float, float, float, float]] = []
 
+        recede_rgb = (2, 132, 199) if sum(pal["bg"]) > 384 else (56, 189, 248)
+        approach_rgb = (235, 82, 58)
+        color_cache: dict[tuple[int, int, int], QColor] = {}
+        sym_pen_cache: dict[tuple[int, int, int], QPen] = {}
+        txt_pen_cache: dict[tuple[int, int, int], QPen] = {}
+        batch_lines: dict[tuple[int, int, int], list[QLineF]] = {}
+        batch_ellipses: list[tuple[tuple[int, int, int], float, float, float]] = []
+
+        bg_rgb = pal["bg"]
+        shadow_pen = QPen(QColor(bg_rgb[0], bg_rgb[1], bg_rgb[2], 200))
+        tentative_pen = QPen(QColor(150, 162, 178, 175), 1.1, Qt.DotLine)
+        tentative_txt_pen = QPen(QColor(150, 162, 178, 175))
+        auto_acq_pen = QPen(QColor(56, 189, 248, 230), 1.3)
+
+        def _color_for(rgb: tuple[int, int, int]) -> QColor:
+            c = color_cache.get(rgb)
+            if c is None:
+                c = QColor(*rgb)
+                color_cache[rgb] = c
+            return c
+
+        def _sym_pen(rgb: tuple[int, int, int]) -> QPen:
+            pen = sym_pen_cache.get(rgb)
+            if pen is None:
+                pen = QPen(_color_for(rgb), 1.3)
+                sym_pen_cache[rgb] = pen
+            return pen
+
+        def _txt_pen(rgb: tuple[int, int, int]) -> QPen:
+            pen = txt_pen_cache.get(rgb)
+            if pen is None:
+                pen = QPen(_color_for(rgb))
+                txt_pen_cache[rgb] = pen
+            return pen
+
         for t in self._tracks:
-            r = (t.rng - caps.range_min) / span * R
+            r = (t.rng - r_min) * px_per_m
             if r < 0 or r > R:
                 continue
-            a = t.az
-            pt = self._pt(cx, cy, r, a)
-            x, y = pt.x(), pt.y()
+            a = t.az + self._rot
+            x = cx + r * sin(a)
+            y = cy - r * cos(a)
 
             if getattr(t, "tentative", False):
-                gcol = QColor(150, 162, 178, 175)
-                p.setBrush(Qt.NoBrush)
-                p.setPen(QPen(gcol, 1.1, Qt.DotLine))
-                p.drawEllipse(QPointF(x, y), 4.0, 4.0)
-                p.setPen(QPen(gcol))
-                p.drawText(QPointF(x + 7, y + 3), f"P{t.tid}")
+                if dense_mode:
+                    batch_ellipses.append(((150, 162, 178), x, y, 4.0))
+                else:
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(tentative_pen)
+                    p.drawEllipse(QPointF(x, y), 4.0, 4.0)
+                    p.setPen(tentative_txt_pen)
+                    p.drawText(QPointF(x + 7, y + 3), f"P{t.tid}")
                 continue
 
             # 颜色：锁定 > 威胁等级 > 多普勒趋近/远离着色 > 默认色
             if t.locked:
-                col = lc
+                rgb = lc_rgb
             elif t.threat >= 3:
-                col = QColor(255, 52, 40)
+                rgb = (255, 52, 40)
             elif t.threat == 2:
-                col = QColor(255, 138, 40)
+                rgb = (255, 138, 40)
             elif t.threat == 1:
-                col = QColor(232, 176, 66)
+                rgb = (232, 176, 66)
             elif self.doppler_color and t.speed >= 0.08 and t.rng > 1e-4:
                 # 径向接近速率 >0 表示靠近本平台（暖红告警），远离表示拉开（青蓝安全）
                 vr = -(t.x * t.vx + t.y * t.vy) / t.rng
                 if vr > 0.08:
-                    col = QColor(235, 82, 58)
+                    rgb = approach_rgb
                 elif vr < -0.08:
-                    col = QColor(2, 132, 199) if sum(pal["bg"]) > 384 else QColor(56, 189, 248)
+                    rgb = recede_rgb
                 else:
-                    col = tc
+                    rgb = tc_rgb
             else:
-                col = tc
+                rgb = tc_rgb
 
             # 2σ 航迹误差置信椭圆（根据 3D Kalman 协方差阵 [cov_x, cov_xy; cov_xy, cov_y] 特征分解）
             cov_x = float(getattr(t, "cov_x", 0.0))
@@ -952,48 +999,73 @@ class PPIWidget(QWidget):
                 disc = sqrt(max(0.0, (cov_x - cov_y) ** 2 + 4.0 * cov_xy * cov_xy))
                 lam1 = max(1e-4, 0.5 * (tr_c + disc))
                 lam2 = max(1e-4, 0.5 * (tr_c - disc))
-                px_per_m = R / span
                 rx_px = max(4.0, min(R * 0.45, 2.0 * sqrt(lam1) * px_per_m))
                 ry_px = max(3.0, min(R * 0.45, 2.0 * sqrt(lam2) * px_per_m))
                 ang_body = degrees(0.5 * atan2(2.0 * cov_xy, cov_x - cov_y))
-                # 数学角 (x右, y上) 转屏幕角度并叠加画布旋转
                 scr_deg = -ang_body + self._rot_deg
                 p.save()
                 p.translate(x, y)
                 p.rotate(scr_deg)
-                p.setBrush(QColor(col.red(), col.green(), col.blue(), 22))
-                p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 135), 1.0, Qt.DashLine))
+                p.setBrush(QColor(rgb[0], rgb[1], rgb[2], 22))
+                p.setPen(QPen(QColor(rgb[0], rgb[1], rgb[2], 135), 1.0, Qt.DashLine))
                 p.drawEllipse(QPointF(0.0, 0.0), rx_px, ry_px)
                 p.restore()
                 p.setBrush(Qt.NoBrush)
 
             if t.locked:
                 h = 7.0
-                p.setPen(QPen(col, 1.4))
+                p.setPen(QPen(_color_for(rgb), 1.4))
                 for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
                     x0, y0 = x + sx * h, y + sy * h
                     p.drawLine(QPointF(x0, y0 - sy * 5), QPointF(x0, y0))
                     p.drawLine(QPointF(x0, y0), QPointF(x0 - sx * 5, y0))
                 p.drawLine(QPointF(cx, cy), QPointF(x, y))
-            elif self.show_zones and self._point_in_auto_acq_zone(t.x, t.y):
-                p.setPen(QPen(QColor(56, 189, 248, 230), 1.3))
+            elif (not dense_mode or self._auto_acquire_zone_ids) and self.show_zones and self._point_in_auto_acq_zone(t.x, t.y):
+                p.setPen(auto_acq_pen)
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(QPointF(x, y), 7.5, 7.5)
 
-            p.setPen(QPen(col, 1.3))
-            p.setBrush(Qt.NoBrush)
-            # 符号按 IFF 分类走：敌三角、友圆、未知菱形，和真实显控的约定一致
-            if t.cls == "敌":
-                p.drawPolygon(QPolygonF([QPointF(x, y - 5.2), QPointF(x + 5.2, y + 3.6),
-                                         QPointF(x - 5.2, y + 3.6)]))
-            elif t.cls == "友":
-                p.drawEllipse(QPointF(x, y), 4.4, 4.4)
-            elif t.cls == "未知":
-                p.drawPolygon(QPolygonF([QPointF(x, y - 5.4), QPointF(x + 5.4, y),
-                                         QPointF(x, y + 5.4), QPointF(x - 5.4, y)]))
+            if dense_mode and not t.locked:
+                if t.cls == "友":
+                    batch_ellipses.append((rgb, x, y, 4.4))
+                else:
+                    lines = batch_lines.get(rgb)
+                    if lines is None:
+                        lines = []
+                        batch_lines[rgb] = lines
+                    if t.cls == "敌":
+                        lines.append(QLineF(x, y - 5.2, x + 5.2, y + 3.6))
+                        lines.append(QLineF(x + 5.2, y + 3.6, x - 5.2, y + 3.6))
+                        lines.append(QLineF(x - 5.2, y + 3.6, x, y - 5.2))
+                    elif t.cls == "未知":
+                        lines.append(QLineF(x, y - 5.4, x + 5.4, y))
+                        lines.append(QLineF(x + 5.4, y, x, y + 5.4))
+                        lines.append(QLineF(x, y + 5.4, x - 5.4, y))
+                        lines.append(QLineF(x - 5.4, y, x, y - 5.4))
+                    else:
+                        lines.append(QLineF(x, y - 4.5, x + 4.5, y + 3.5))
+                        lines.append(QLineF(x + 4.5, y + 3.5, x - 4.5, y + 3.5))
+                        lines.append(QLineF(x - 4.5, y + 3.5, x, y - 4.5))
             else:
-                p.drawPolygon(QPolygonF([QPointF(x, y - 4.5), QPointF(x + 4.5, y + 3.5),
-                                         QPointF(x - 4.5, y + 3.5)]))
+                p.setPen(_sym_pen(rgb))
+                p.setBrush(Qt.NoBrush)
+                # 符号按 IFF 分类走：敌三角、友圆、未知菱形，和真实显控的约定一致
+                if t.cls == "敌":
+                    p.drawPolygon(QPolygonF([QPointF(x, y - 5.2), QPointF(x + 5.2, y + 3.6),
+                                             QPointF(x - 5.2, y + 3.6)]))
+                elif t.cls == "友":
+                    p.drawEllipse(QPointF(x, y), 4.4, 4.4)
+                elif t.cls == "未知":
+                    p.drawPolygon(QPolygonF([QPointF(x, y - 5.4), QPointF(x + 5.4, y),
+                                             QPointF(x, y + 5.4), QPointF(x - 5.4, y)]))
+                else:
+                    p.drawPolygon(QPolygonF([QPointF(x, y - 4.5), QPointF(x + 4.5, y + 3.5),
+                                             QPointF(x - 4.5, y + 3.5)]))
+
+            want_label = (not dense_mode) or t.locked or t.threat >= 2 or labels_drawn < label_budget
+            if not want_label:
+                continue
+            labels_drawn += 1
 
             lab = f"T{t.tid} {_fmt_rng(t.rng, caps.range_max)}"
             if caps.has_velocity and t.speed >= 0.05:
@@ -1007,25 +1079,32 @@ class PPIWidget(QWidget):
             for _ in range(6):
                 rect = (tx - 2, ty - 10, tw + 4, 13)
                 clash = any(
-                    not (rect[0] + rect[2] < r[0] or r[0] + r[2] < rect[0]
-                         or rect[1] + rect[3] < r[1] or r[1] + r[3] < rect[1])
-                    for r in placed)
+                    not (rect[0] + rect[2] < r_b[0] or r_b[0] + r_b[2] < rect[0]
+                         or rect[1] + rect[3] < r_b[1] or r_b[1] + r_b[3] < rect[1])
+                    for r_b in placed)
                 if not clash:
                     break
                 ty += 12
             placed.append((tx - 2, ty - 10, tw + 4, 13))
 
             if abs(ty - (y - 9 if y > cy else y + 16)) > 1.0:
-                p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 110), 1, Qt.DotLine))
+                p.setPen(QPen(QColor(rgb[0], rgb[1], rgb[2], 110), 1, Qt.DotLine))
                 p.drawLine(QPointF(x + (5 if tx > x else -5), y),
                            QPointF(tx + (0 if tx > x else tw), ty - 3))
 
-            shadow = QColor(*pal["bg"])
-            shadow.setAlpha(200)
-            p.setPen(QPen(shadow))
+            p.setPen(shadow_pen)
             p.drawText(QPointF(tx + 1, ty + 1), lab)
-            p.setPen(QPen(col))
+            p.setPen(_txt_pen(rgb))
             p.drawText(QPointF(tx, ty), lab)
+
+        if batch_lines or batch_ellipses:
+            p.setBrush(Qt.NoBrush)
+            for rgb, lines in batch_lines.items():
+                p.setPen(_sym_pen(rgb))
+                p.drawLines(lines)
+            for rgb, ex, ey, er in batch_ellipses:
+                p.setPen(tentative_pen if rgb == (150, 162, 178) else _sym_pen(rgb))
+                p.drawEllipse(QPointF(ex, ey), er, er)
 
     # ------------------------------------------------------------------ #
     def _geometry(self) -> tuple[float, float, float]:

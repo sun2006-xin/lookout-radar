@@ -121,7 +121,7 @@ flowchart LR
 :: 2. 启动图形界面
 .venv\Scripts\python.exe main.py
 
-:: 3. 无窗口自检 / 全量本地验证（编译 + 50 组单元测试 + 自检 + 夹具回归）
+:: 3. 无窗口自检 / 全量本地验证（编译 + 69 组单元测试 + 自检 + 9 份夹具回归）
 .venv\Scripts\python.exe main.py --selftest
 .venv\Scripts\python.exe tools\check.py
 ```
@@ -155,12 +155,14 @@ dist\Lookout\Lookout.exe --selftest
 |---|---|---|
 | 内置合成模拟器 & 模拟电子站 | 扇区 / 全向 / 3D RHI | 旋转/凝视/3D 俯仰三模，支持增益 / STC / FTC 下行控制演示 |
 | 相控阵 / 脉冲多普勒仿真 (`sim_aesa`) | RD + PPI | 9 目标 + 距离多普勒热图 + IFF + 威胁分级 |
+| TI **IWR6843 / AWR1843 / AWR2944** (`ti_mmwave`) | RD + 3D | 标准 40B Header + UART TLV（Type 1/2/7/1010/1011/1012/1020）+ 双向指令 |
 | 海凌科 **LD2450 / LD2410** | 毫米波 | 24G 存在感应（9 距离门）与三目标跟踪，支持连帧突发缓冲与径向速度矢量投影 |
 | 乐动 **LD19 / LD06 / D500** | 激光雷达 | 360° 旋转扫描（默认 230400 bps），CRC 校验 + 碎片重同步 |
-| **HC-SR04 + 舵机** | 超声波 | 180° 机械扫描文本协议（`firmware/hc_sr04_servo.ino` 附完整固件） |
-| 航海 ARPA (`nmea_ttm`) | 全向 | 标准 NMEA-0183 `$RATTM` 报文（海里/节自动换算米制） |
-| 77G / 自定义串口或网口设备 | 扇区 / 全向 | 通过 **「工具 → 通用协议雷达适配向导」** 零代码配置 CSV 文本或定长二进制帧 |
-| 多站融合 (`multi` / `multi_demo`) | 6×60° 融合 | 多站标定拼接、最小二乘交会与交叉抗欺骗 |
+| **HC-SR04 + 舵机** & MCU `AA 55` 协议 | 超声波 / 极坐标 | 180° 机械扫描文本协议（`firmware/hc_sr04_servo.ino`）与 `mcu_servo` / `mcu_car` 舵机回差/载体稳态 |
+| 航海 **Navico BR24/4G Spoke** (`marine_spoke`) & ARPA (`nmea_ttm`) | 全向 | 8B FrameHeader + 24B SpokeHeader + 4-bit nibble 扫描线与 `0xC1` 下行控制；标准 NMEA-0183 `$RATTM` |
+| 空管与无人机监视（`asterix` / `adsb` / `odid`） | 全向 / 3D | ASTERIX CAT 048（含高位 FRN）/ CAT 240、ADS-B SBS-1 / `dump1090` / Mode-S Beast 30005（CRC24 + CPR）、Open Drone ID |
+| 77G / 自定义串口或网口设备 | 扇区 / 全向 | 通过 **「工具 → 通用协议雷达适配向导」** 零代码配置 11 套预设或 CSV / 二进制帧 |
+| 多站融合 (`multi` / `multi_demo`) | 6×60° 融合 | 多站标定拼接、异步恒速时间外推、最小二乘交会与交叉抗欺骗 |
 
 ### 真机联调稳定性机制（v1.3.1）
 
@@ -230,21 +232,23 @@ def setup(api):
 
 ### 自动化测试与 CI
 
-项目内置 **50 组不打桩（Zero-Mock）核心测试**，直接运行真实信号检测、跟踪、SQLite 持久化、离线任务对比与录制夹具回归：
+项目内置 **69 组不打桩（Zero-Mock）核心测试**，直接运行真实信号检测、跟踪、SQLite 持久化、离线任务对比、双 TCP 异步抗欺骗 SIL 与录制夹具回归：
 
 ```bat
-.venv\Scripts\python.exe tests\test_core.py   :: 50 组单元测试
-.venv\Scripts\python.exe tools\check.py       :: 编译 + 单元测试 + 链路自检 + 5 份夹具回归
+.venv\Scripts\python.exe tests\test_core.py   :: 69 组单元测试
+.venv\Scripts\python.exe tools\check.py       :: 编译 + 69 组单元测试 + 链路自检 + 9 份夹具回归
+.venv\Scripts\python.exe tools\eval_sil.py    :: 9 协议全链路 TCP SIL + 双 TCP 异步欺骗闭环考核
+.venv\Scripts\python.exe tools\bench.py       :: 算法固定开销（3.49ms）与 2000 目标千点 UI 渲染基准
 ```
 
 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 **`Windows / Ubuntu / macOS` × Python `3.11 / 3.12`**（无头 `QT_QPA_PLATFORM=offscreen`）持续执行全量验证。
 
 ### 已知边界与后续计划
 
-- [x] **软件生态与显控全线完善**：7 套 UI 主题、场景驱动自适应停靠台、画布直编辑与多边形顶点拖拽、3D RHI 剖面
-- [x] **深水区跟踪与检测**：CA/GO/OS-CFAR、静态杂波背景图、陆地掩膜、M/N 起批、GNN 匈牙利匹配与 3D Kalman/IMM
-- [x] **外部互通与任务闭环**：离线 `.mbtiles` 海图、AIS + NMEA 本船定位、ROS 2 `.mcap`、一体化任务包录制与离线重算对比
-- [ ] **阶段 A 实机现场联调**：目前 LD19/LD06、LD2450/LD2410、BLE 与多站组网均通过录制夹具与传输层加固回归，仍待对应实体硬件进行现场实测标定
+- [x] **软件生态与显控全线完善**：7 套 UI 主题、工程级 B 显 / dBFS A 显 / PPI 物理余晖与千点批量渲染（2000 目标 + 360×256 矩阵实测 PPI `13.35 ms` / BScope `12.07 ms`）、3D RHI 剖面
+- [x] **深水区跟踪与检测**：CA/GO/OS-CFAR、静态杂波背景图、陆地掩膜、防区 `auto_acquire` 单帧强起批、GNN 匈牙利匹配、3D Kalman/IMM、多站异步外推与外部双 TCP 交叉抗欺骗 SIL（误差 `0.286 m`、欺骗召回 `1.000`）
+- [x] **跨行业标准协议与外部 SIL 闭环**：Navico BR24/4G Spoke（SIL 稳态 OSPA `0.283 m`）、ASTERIX CAT 048 全量 FRN（`0.887 m`）、ADS-B Beast 30005（`0.826 m`）、离线 `.mbtiles` 海图、AIS + NMEA 本船定位、ROS 2 `.mcap` 与一体化任务包录制
+- [ ] **阶段 A（`A1~A4`）实机现场联调**：目前 LD19/LD06、LD2450/LD2410、BLE 与多站组网均通过录制夹具、传输层加固与外部 SIL 回归，仍待对应实体硬件到位后执行现场实测标定
 - [ ] **阶段 B4 原始 ADC → FFT 处理链**：待接入 IWR6843 + DCA1000 等相参原始中频采样硬件后展开
 - **已知小边界**：联网 GIS 栅格瓦片在室外 `>= 30 m` 量程可见街道与岸线，IP 自动定位为城市级精度；`STC/FTC` 下行参数控制目前仅内置模拟器完整响应；AIS 聚焦位置报告（消息类型 1/2/3/18/19）。
 

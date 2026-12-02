@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
@@ -220,32 +220,77 @@ class BScopeWidget(QWidget):
         if self._tracks:
             p.save()
             p.setClipRect(rc)
+            c_lock = QColor(*pal["lock"])
+            c_dim = QColor(*pal["dim"])
+            c_tgt = QColor(*pal["target"])
+            pen_lock = QPen(c_lock, 1.6)
+            pen_dim = QPen(c_dim, 1.6)
+            pen_tgt = QPen(c_tgt, 1.6)
+            tpen_lock = QPen(c_lock)
+            tpen_dim = QPen(c_dim)
+            tpen_tgt = QPen(c_tgt)
+
+            dense_mode = len(self._tracks) > 120
+            label_budget = 60 if dense_mode else len(self._tracks)
+            labels_drawn = 0
+            lines_dim: list[QLineF] = []
+            lines_tgt: list[QLineF] = []
+            left = rc.left()
+            bottom = rc.bottom()
+            width = rc.width()
+            height = rc.height()
+            wrap_az = az_min >= -180.0 and az_max <= 180.0
+
             for t in self._tracks:
                 az_d = float(t.az_deg)
-                if az_min >= -180.0 and az_max <= 180.0:
+                if wrap_az:
                     az_d = ((az_d + 180.0) % 360.0) - 180.0
                 rng_m = float(t.rng)
                 if az_d < az_min - 1.0 or az_d > az_max + 1.0 or rng_m < r_min - 0.5 or rng_m > r_max * 1.05:
                     continue
-                tx = rc.left() + rc.width() * ((az_d - az_min) / az_span)
-                ty = rc.bottom() - rc.height() * ((rng_m - r_min) / r_span)
+                tx = left + width * ((az_d - az_min) / az_span)
+                ty = bottom - height * ((rng_m - r_min) / r_span)
                 if t.locked:
-                    col = QColor(*pal["lock"])
-                elif t.tentative:
-                    col = QColor(*pal["dim"])
+                    p.setPen(pen_lock)
+                    p.setBrush(c_lock)
+                    p.drawEllipse(QPointF(tx, ty), 4.2, 4.2)
+                    p.drawLine(QPointF(tx - 6, ty), QPointF(tx + 6, ty))
+                    p.drawLine(QPointF(tx, ty - 6), QPointF(tx, ty + 6))
+                    tpen = tpen_lock
+                elif dense_mode:
+                    bucket = lines_dim if t.tentative else lines_tgt
+                    bucket.append(QLineF(tx - 6, ty, tx + 6, ty))
+                    bucket.append(QLineF(tx, ty - 6, tx, ty + 6))
+                    bucket.append(QLineF(tx, ty - 4.2, tx + 4.2, ty))
+                    bucket.append(QLineF(tx + 4.2, ty, tx, ty + 4.2))
+                    bucket.append(QLineF(tx, ty + 4.2, tx - 4.2, ty))
+                    bucket.append(QLineF(tx - 4.2, ty, tx, ty - 4.2))
+                    tpen = tpen_dim if t.tentative else tpen_tgt
                 else:
-                    col = QColor(*pal["target"])
-                p.setPen(QPen(col, 1.6))
-                p.setBrush(col if t.locked else Qt.NoBrush)
-                p.drawEllipse(QPointF(tx, ty), 4.2, 4.2)
-                p.drawLine(QPointF(tx - 6, ty), QPointF(tx + 6, ty))
-                p.drawLine(QPointF(tx, ty - 6), QPointF(tx, ty + 6))
-                lab = f"T{t.tid}" if t.tid >= 0 else f"{rng_m:.1f}m"
-                p.setPen(QPen(col))
-                p.drawText(
-                    QPointF(min(rc.right() - 32, tx + 7), max(rc.top() + 11, ty - 4)),
-                    lab,
-                )
+                    p.setPen(pen_dim if t.tentative else pen_tgt)
+                    p.setBrush(Qt.NoBrush)
+                    p.drawEllipse(QPointF(tx, ty), 4.2, 4.2)
+                    p.drawLine(QPointF(tx - 6, ty), QPointF(tx + 6, ty))
+                    p.drawLine(QPointF(tx, ty - 6), QPointF(tx, ty + 6))
+                    tpen = tpen_dim if t.tentative else tpen_tgt
+
+                if (not dense_mode) or t.locked or labels_drawn < label_budget:
+                    labels_drawn += 1
+                    lab = f"T{t.tid}" if t.tid >= 0 else f"{rng_m:.1f}m"
+                    p.setPen(tpen)
+                    p.drawText(
+                        QPointF(min(rc.right() - 32, tx + 7), max(rc.top() + 11, ty - 4)),
+                        lab,
+                    )
+
+            if dense_mode:
+                p.setBrush(Qt.NoBrush)
+                if lines_dim:
+                    p.setPen(pen_dim)
+                    p.drawLines(lines_dim)
+                if lines_tgt:
+                    p.setPen(pen_tgt)
+                    p.drawLines(lines_tgt)
             p.restore()
         elif scan_sorted is None or scan_sorted.size == 0:
             p.setPen(QPen(QColor(*pal["dim"])))

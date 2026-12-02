@@ -5,6 +5,9 @@
   - 海凌科 HLK-LD2450 30B 定长帧（bit15 独立符号位）
   - LDROBOT LD19 / LD06 47B 扫描包（标准 CRC8 0x4D 查表）
   - 通用 MCU `AA 55` 变长帧族（极坐标回波 0x01 / 小车位姿 0x02 / 控制命令 0x03 + CRC16-Modbus）
+  - Navico BR24/4G 以太网 Spoke 帧（8B FrameHeader + 24B SpokeHeader + 4-bit nibble + 0xC1 控制帧）
+  - EUROCONTROL ASTERIX CAT 048 全量 FRN 数据块（I048/010..220..240..161..200）
+  - ADS-B Mode-S Beast 30005 二进制流（0x1A 转义 + DF17 CPR + CRC24 0x1FFF409）
 """
 from __future__ import annotations
 

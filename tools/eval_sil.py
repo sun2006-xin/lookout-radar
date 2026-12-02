@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
 import time
 from pathlib import Path
@@ -27,6 +28,8 @@ for _s in (sys.stdout, sys.stderr):
 
 import radarscope.drivers  # noqa: E402, F401
 from radarscope.core.calibration import SweepCalib  # noqa: E402
+from radarscope.core.driver import get_driver  # noqa: E402
+from radarscope.core.fusion import FusionEngine, SensorSpec  # noqa: E402
 from radarscope.core.metrics import gospa_distance, ospa_distance  # noqa: E402
 from radarscope.core.model import Target  # noqa: E402
 from radarscope.core.runtime import RadarEngineRuntime  # noqa: E402
@@ -184,6 +187,158 @@ def run_sil_benchmark(
     }
 
 
+def run_ew_deception_sil(
+    duration_s: float = 1.6,
+    rate_a_hz: float = 4.0,
+    rate_b_hz: float = 18.0,
+) -> dict:
+    """双外部 TCP Socket 多站异步时间外推 + 单站 DRFM 欺骗交叉识别 SIL 闭环考核。"""
+    t0 = time.monotonic()
+    srv_a = HardwareSimServer(
+        protocol="ew_deception",
+        transport="tcp",
+        host="127.0.0.1",
+        port=0,
+        rate_hz=float(rate_a_hz),
+        station_x=-2.0,
+        station_y=0.0,
+        station_bearing_deg=0.0,
+        world_t0=t0,
+    )
+    srv_b = HardwareSimServer(
+        protocol="ew_deception",
+        transport="tcp",
+        host="127.0.0.1",
+        port=0,
+        rate_hz=float(rate_b_hz),
+        station_x=2.0,
+        station_y=0.0,
+        station_bearing_deg=10.0,
+        deception_targets=[],
+        world_t0=t0,
+    )
+    srv_a.start()
+    srv_b.start()
+
+    eng = FusionEngine(
+        n_az=360,
+        n_rng=200,
+        range_min=0.2,
+        range_max=30.0,
+        rate=35.0,
+        stale_s=1.0,
+        async_extrapolate=True,
+    )
+    eng.cluster_m = 1.8
+
+    fusion_errs: list[float] = []
+    gospas: list[float] = []
+    fps: list[int] = []
+    fns: list[int] = []
+    dec_hits = 0
+    dec_total = 0
+    last_real_count = 0
+
+    try:
+        ep_a = f"tcp://127.0.0.1:{srv_a.bound_port}"
+        ep_b = f"tcp://127.0.0.1:{srv_b.bound_port}"
+        drv_a = get_driver("ti_mmwave")()
+        drv_b = get_driver("ti_mmwave")()
+        drv_a.open(endpoint=ep_a)
+        drv_b.open(endpoint=ep_b)
+        eng.attach(
+            SensorSpec(
+                name="Station-A",
+                driver="ti_mmwave",
+                endpoint=ep_a,
+                x=-2.0,
+                y=0.0,
+                bearing_deg=0.0,
+                fov_deg=120.0,
+                range_max=30.0,
+            ),
+            drv_a,
+        )
+        eng.attach(
+            SensorSpec(
+                name="Station-B",
+                driver="ti_mmwave",
+                endpoint=ep_b,
+                x=2.0,
+                y=0.0,
+                bearing_deg=10.0,
+                fov_deg=120.0,
+                range_max=30.0,
+            ),
+            drv_b,
+        )
+
+        # 等待双站均收到首帧真实 TCP 报文，确保进入共视重叠区
+        warmup_dl = time.monotonic() + 2.5
+        while time.monotonic() < warmup_dl:
+            eng.poll()
+            if all(c.frame is not None for c in eng._children):
+                break
+            time.sleep(0.005)
+
+        eval_dl = time.monotonic() + max(0.2, float(duration_s))
+        while time.monotonic() < eval_dl:
+            frame = eng.poll()
+            if frame is None:
+                time.sleep(0.004)
+                continue
+            truth_snap = srv_a.truth_snapshot()
+            real_truth = _targets_from_truth(truth_snap.get("targets", []))
+            dec_truth = truth_snap.get("deception_targets", [])
+            dec_pts = frame.meta.get("deception_points", [])
+
+            for dtgt in dec_truth:
+                dec_total += 1
+                if any(
+                    math.hypot(float(dx) - float(dtgt["x"]), float(dy) - float(dtgt["y"])) <= 1.5
+                    for dx, dy in dec_pts
+                ):
+                    dec_hits += 1
+
+            real_fused = [t for t in frame.targets if getattr(t, "views", 1) >= 2]
+            last_real_count = len(real_fused)
+            ospa_val, _, _ = ospa_distance(real_truth, real_fused, c=_OSPA_CUTOFF_M)
+            gospa_res = gospa_distance(real_truth, real_fused, c=_OSPA_CUTOFF_M)
+            fusion_errs.append(float(ospa_val))
+            gospas.append(float(gospa_res["gospa"]))
+            fps.append(int(gospa_res["fp"]))
+            fns.append(int(gospa_res["fn"]))
+
+        bad_frames = sum(int(getattr(c.dev, "_bad", 0)) for c in eng._children)
+    finally:
+        try:
+            eng.detach_all()
+        except Exception as exc:
+            LOG.warning("EW deception engine detach failed: %s", exc)
+        for srv in (srv_a, srv_b):
+            try:
+                srv.stop()
+            except Exception as exc:
+                LOG.warning("EW deception hardware sim stop failed: %s", exc)
+
+    mean_err = float(sum(fusion_errs) / len(fusion_errs)) if fusion_errs else float(_OSPA_CUTOFF_M)
+    mean_gospa = float(sum(gospas) / len(gospas)) if gospas else float(_OSPA_CUTOFF_M)
+    dec_recall = float(dec_hits / dec_total) if dec_total > 0 else 0.0
+    return {
+        "protocol": "ew_deception",
+        "frames": len(fusion_errs),
+        "bad_frames": int(bad_frames),
+        "mean_fusion_err": mean_err,
+        "mean_gospa": mean_gospa,
+        "deception_recall": dec_recall,
+        "dec_hits": int(dec_hits),
+        "dec_total": int(dec_total),
+        "fp": int(sum(fps)),
+        "fn": int(sum(fns)),
+        "tracks_final": int(last_real_count),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lookout 全链路 SIL 闭环精度考核")
     parser.add_argument("--duration", type=float, default=None, help="单协议运行时长（秒）")
@@ -221,6 +376,16 @@ def main(argv: list[str] | None = None) -> int:
             f"{res['mean_ospa']:.3f} | {res['steady_ospa']:.3f} | {res['steady_gospa']:.3f} | "
             f"{res['loc_error']:.3f} | {res['fp']} | {res['fn']} | {res['tracks_final']} |"
         )
+
+    ew_res = run_ew_deception_sil(duration_s=args.duration if args.duration is not None else 1.6)
+    print()
+    print("| 多站异步抗欺骗场景 | 融合帧数 | 错帧 | 异步融合误差(m) | GOSPA | 欺骗召回率 | 实目标数 |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
+    print(
+        f"| ew_deception (双TCP异步+DRFM) | {ew_res['frames']} | {ew_res['bad_frames']} | "
+        f"{ew_res['mean_fusion_err']:.3f} | {ew_res['mean_gospa']:.3f} | "
+        f"{ew_res['deception_recall']:.3f} | {ew_res['tracks_final']} |"
+    )
     return 0
 
 

@@ -166,6 +166,92 @@ def bench_storage() -> list[tuple[str, float]]:
     return [("SQLite 写一帧航迹（8 目标，强制提交）", ms)]
 
 
+def bench_high_throughput_ui(
+    n_targets: int = 2000,
+    n_az: int = 360,
+    n_rng: int = 256,
+) -> list[tuple[str, float]]:
+    """可选：在 PyQt5 无头模式可用时压测千点级 PPIWidget / BScopeWidget 单帧渲染耗时。"""
+    import os
+    try:
+        from PyQt5.QtWidgets import QApplication
+        from radarscope.core.model import RadarFrame
+        from radarscope.ui.bscope import BScopeWidget
+        from radarscope.ui.ppi import PPIWidget
+    except Exception:
+        return []
+
+    if not os.environ.get("QT_QPA_PLATFORM") and sys.platform != "win32":
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+    try:
+        _app = QApplication.instance() or QApplication([])
+    except Exception:
+        return []
+
+    caps = Capabilities(
+        name="HighThroughputBench",
+        form="omni",
+        has_scan=True,
+        has_azimuth=True,
+        has_targets=True,
+        has_velocity=True,
+        az_fov=360.0,
+        range_min=0.5,
+        range_max=100.0,
+    )
+    rng = np.random.default_rng(42)
+    az_ax = np.radians(np.linspace(-180.0, 180.0, n_az, endpoint=False, dtype=np.float32))
+    r_ax = np.linspace(0.5, 100.0, n_rng, dtype=np.float32)
+    scan = rng.uniform(0.0, 0.35, size=(n_az, n_rng)).astype(np.float32)
+    tracks = [
+        Target(
+            x=float(rng.uniform(-75.0, 75.0)),
+            y=float(rng.uniform(-75.0, 75.0)),
+            vx=float(rng.uniform(-8.0, 8.0)),
+            vy=float(rng.uniform(-8.0, 8.0)),
+            snr=0.75,
+            tid=i + 1,
+            locked=(i == 0),
+        )
+        for i in range(n_targets)
+    ]
+
+    ppi = PPIWidget()
+    ppi.resize(520, 520)
+    ppi.set_capabilities(caps)
+
+    bs = BScopeWidget()
+    bs.resize(520, 260)
+    bs.set_capabilities(caps)
+
+    ts_box = [1.0]
+
+    def step_ppi() -> None:
+        ts_box[0] += 0.05
+        fr = RadarFrame(timestamp=ts_box[0], scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
+        ppi.push_frame(fr, tracks)
+        ppi.grab()
+
+    def step_bscope() -> None:
+        ts_box[0] += 0.05
+        fr = RadarFrame(timestamp=ts_box[0], scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
+        bs.push_frame(fr, tracks)
+        bs.grab()
+
+    try:
+        ppi_ms = timeit(step_ppi, n=25, warmup=3)
+        bs_ms = timeit(step_bscope, n=25, warmup=3)
+    finally:
+        ppi.close()
+        bs.close()
+
+    return [
+        (f"PPI 千点渲染（{n_targets}目标 + {n_az}×{n_rng}）", ppi_ms),
+        (f"BScope 千点渲染（{n_targets}目标 + {n_az}×{n_rng}）", bs_ms),
+    ]
+
+
 # --------------------------------------------------------------------------- #
 def main() -> int:
     print(f"机器：{platform.processor() or platform.machine()} · "
@@ -191,6 +277,15 @@ def main() -> int:
     print(f"| **合计** | **{total:.2f}** |")
     print()
     print(f"→ 单帧预算 50 ms（20 fps）时，占用 {total / 50 * 100:.0f}%。")
+
+    ui_rows = bench_high_throughput_ui()
+    if ui_rows:
+        print()
+        print("## 高通量千点 UI 渲染（PyQt5）\n")
+        print("| 控件场景 | 中位耗时(ms) |")
+        print("|---|---:|")
+        for name, ms in ui_rows:
+            print(f"| {name} | {ms:.2f} |")
     return 0
 
 

@@ -1,7 +1,7 @@
 """独立外部虚拟硬件与场景发包台（TCP / UDP / Serial + 物理场景推进 + 下行控制）。
 
 本模块完全独立于 PyQt5 与主控 UI 进程运行，通过真实网络/串口字节流与 Lookout 通信：
-  - 支持协议表驱动分派：ti_mmwave / ld2450 / ld19 / mcu_servo / mcu_car
+  - 支持协议表驱动分派：ti_mmwave / ld2450 / ld19 / mcu_servo / mcu_car / marine_spoke / asterix_cat048 / adsb_beast / ew_deception
   - 支持外部 .bin 原始字节流分片回放（--replay）
   - 支持物理推进（静态墙体杂波 + 多运动目标 + 小车自运动 + 舵机反向 backlash）
   - 支持同一连接/端口非阻塞接收上位机下行命令（SET GAIN/STC/FTC/RANGE/RATE/PAUSED 等）
@@ -90,6 +90,18 @@ class _SimTarget:
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
+
+
+def _bounce_axis(p0: float, v: float, lo: float, hi: float, elapsed: float) -> tuple[float, float]:
+    span = max(1e-6, hi - lo)
+    if abs(v) < 1e-12:
+        return _clamp(p0, lo, hi), 0.0
+    u = (_clamp(p0, lo, hi) - lo) + v * elapsed
+    q = math.floor(u / span)
+    rem = u - q * span
+    if (q & 1) == 0:
+        return lo + rem, v
+    return hi - rem, -v
 
 
 _NAVICO_CMD_LEN: dict[bytes, int] = {
@@ -185,6 +197,11 @@ class HardwareSimServer:
         backlash_deg: float = 0.0,
         car_speed: float = 0.0,
         replay_file: str | Path | None = None,
+        station_x: float = 0.0,
+        station_y: float = 0.0,
+        station_bearing_deg: float = 0.0,
+        deception_targets: list[tuple[str, int, float, float, float, float, float, float]] | None = None,
+        world_t0: float | None = None,
     ) -> None:
         if protocol not in _PROTOCOL_ENCODERS:
             raise ValueError(
@@ -205,6 +222,7 @@ class HardwareSimServer:
         self.backlash_deg = float(backlash_deg)
         self.car_speed = max(0.0, float(car_speed))
         self.replay_file = Path(replay_file) if replay_file is not None else None
+        self._world_t0: float | None = float(world_t0) if world_t0 is not None else None
 
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
@@ -226,9 +244,9 @@ class HardwareSimServer:
         # 物理场景真值状态
         self._sim_ts: float = 0.0
         self._frame_no: int = 0
-        self._carrier_x: float = 0.0
-        self._carrier_y: float = 0.0
-        self._carrier_yaw_deg: float = 0.0
+        self._carrier_x: float = float(station_x)
+        self._carrier_y: float = float(station_y)
+        self._carrier_yaw_deg: float = float(station_bearing_deg)
         self._carrier_vx: float = 0.0
         self._carrier_vy: float = 0.0
 
@@ -238,6 +256,7 @@ class HardwareSimServer:
         self._marine_az_deg: float = 0.0
         self._marine_scan_no: int = 0
 
+        self._deception_targets: list[_SimTarget] = []
         if self.protocol == "marine_spoke":
             self._range_max = 120.0
             self._targets = [
@@ -254,6 +273,19 @@ class HardwareSimServer:
                 _SimTarget("CSN303", 303, 7500.0, -10500.0, 3600.0, -32.0, 24.0, 0.88),
             ]
             self._wall_clutter = ()
+        elif self.protocol == "ew_deception":
+            self._range_max = 30.0
+            self._targets = [
+                _SimTarget("EW-Real-1", 1, -2.5, 9.0, 1.0, 3.2, 0.3, 0.90),
+                _SimTarget("EW-Real-2", 2, 2.0, 13.0, 1.2, -2.4, 0.5, 0.85),
+            ]
+            self._wall_clutter = ()
+            if deception_targets is None:
+                self._deception_targets = [
+                    _SimTarget("DRFM-Decoy-1", 901, 0.2, 17.5, 0.9, 0.0, 1.2, 0.78),
+                ]
+            else:
+                self._deception_targets = [_SimTarget(*t) for t in deception_targets]
         else:
             self._targets = [
                 _SimTarget("T1", 1, 1.2, 2.5, 0.8, 0.35, -0.12, 0.85),
@@ -265,6 +297,11 @@ class HardwareSimServer:
                 (0.9, 5.5, 0.0, 0.58),
                 (2.8, 5.1, 0.0, 0.48),
             )
+            if deception_targets:
+                self._deception_targets = [_SimTarget(*t) for t in deception_targets]
+
+        self._t0_targets = [(t.x, t.y, t.vx, t.vy) for t in self._targets]
+        self._t0_deception = [(t.x, t.y, t.vx, t.vy) for t in self._deception_targets]
 
         # 传输句柄
         self._srv_sock: socket.socket | None = None
@@ -330,7 +367,9 @@ class HardwareSimServer:
     def truth_snapshot(self) -> dict:
         """返回当前真实世界物理基准（供 SIL 闭环精度评测对比）。"""
         with self._lock:
-            return {
+            if self._world_t0 is not None and self.car_speed <= 0.0:
+                self._sync_world_targets_locked(max(0.0, time.monotonic() - self._world_t0))
+            snap = {
                 "ts": self._sim_ts,
                 "carrier": {
                     "x": self._carrier_x,
@@ -352,6 +391,20 @@ class HardwareSimServer:
                     for t in self._targets
                 ],
             }
+            if self._deception_targets:
+                snap["deception_targets"] = [
+                    {
+                        "name": t.name,
+                        "x": t.x,
+                        "y": t.y,
+                        "z": t.z,
+                        "vx": t.vx,
+                        "vy": t.vy,
+                        "rcs": t.rcs,
+                    }
+                    for t in self._deception_targets
+                ]
+            return snap
 
     # ------------------------------------------------------------------ #
     # 传输生命周期
@@ -641,39 +694,56 @@ class HardwareSimServer:
                 self._tx_frames += 1
                 self._tx_bytes += len(payload)
 
-    def _advance_physics_locked(self, dt: float) -> None:
-        self._sim_ts += dt
-
-        # 1. 小车自身运动（0° 为正前方 +Y，90° 为正右方 +X）
-        if self.car_speed > 0.0:
-            turn_dps = 12.0
-            self._carrier_yaw_deg = (self._carrier_yaw_deg + turn_dps * dt) % 360.0
-            yaw_rad = math.radians(self._carrier_yaw_deg)
-            self._carrier_vx = self.car_speed * math.sin(yaw_rad)
-            self._carrier_vy = self.car_speed * math.cos(yaw_rad)
-            self._carrier_x += self._carrier_vx * dt
-            self._carrier_y += self._carrier_vy * dt
-        else:
-            self._carrier_vx = 0.0
-            self._carrier_vy = 0.0
-
-        # 2. 运动目标推进与边界反射
+    def _sync_world_targets_locked(self, elapsed: float) -> None:
+        self._sim_ts = elapsed
         bound = max(4.0, self._range_max * 0.85)
         is_omni = self.protocol in ("marine_spoke", "asterix_cat048", "adsb_beast")
-        for tgt in self._targets:
-            tgt.x += tgt.vx * dt
-            tgt.y += tgt.vy * dt
-            if abs(tgt.x - self._carrier_x) > bound:
-                tgt.vx = -tgt.vx
-                tgt.x = self._carrier_x + math.copysign(bound, tgt.x - self._carrier_x)
-            if is_omni:
-                if abs(tgt.y - self._carrier_y) > bound:
-                    tgt.vy = -tgt.vy
-                    tgt.y = self._carrier_y + math.copysign(bound, tgt.y - self._carrier_y)
+        y_lo = -bound if is_omni else 0.8
+        for tgt, (x0, y0, vx0, vy0) in zip(self._targets, self._t0_targets):
+            tgt.x, tgt.vx = _bounce_axis(x0, vx0, -bound, bound, elapsed)
+            tgt.y, tgt.vy = _bounce_axis(y0, vy0, y_lo, bound, elapsed)
+        for tgt, (x0, y0, vx0, vy0) in zip(self._deception_targets, self._t0_deception):
+            tgt.x, tgt.vx = _bounce_axis(x0, vx0, -bound, bound, elapsed)
+            tgt.y, tgt.vy = _bounce_axis(y0, vy0, y_lo, bound, elapsed)
+
+    def _advance_physics_locked(self, dt: float) -> None:
+        if self._world_t0 is not None and self.car_speed <= 0.0:
+            self._carrier_vx = 0.0
+            self._carrier_vy = 0.0
+            self._sync_world_targets_locked(max(0.0, time.monotonic() - self._world_t0))
+        else:
+            self._sim_ts += dt
+
+            # 1. 小车自身运动（0° 为正前方 +Y，90° 为正右方 +X）
+            if self.car_speed > 0.0:
+                turn_dps = 12.0
+                self._carrier_yaw_deg = (self._carrier_yaw_deg + turn_dps * dt) % 360.0
+                yaw_rad = math.radians(self._carrier_yaw_deg)
+                self._carrier_vx = self.car_speed * math.sin(yaw_rad)
+                self._carrier_vy = self.car_speed * math.cos(yaw_rad)
+                self._carrier_x += self._carrier_vx * dt
+                self._carrier_y += self._carrier_vy * dt
             else:
-                if (tgt.y - self._carrier_y) < 0.8 or (tgt.y - self._carrier_y) > bound:
-                    tgt.vy = -tgt.vy
-                    tgt.y = _clamp(tgt.y, self._carrier_y + 0.8, self._carrier_y + bound)
+                self._carrier_vx = 0.0
+                self._carrier_vy = 0.0
+
+            # 2. 运动目标与单站欺骗假目标推进与边界反射
+            bound = max(4.0, self._range_max * 0.85)
+            is_omni = self.protocol in ("marine_spoke", "asterix_cat048", "adsb_beast")
+            for tgt in (*self._targets, *self._deception_targets):
+                tgt.x += tgt.vx * dt
+                tgt.y += tgt.vy * dt
+                if abs(tgt.x - self._carrier_x) > bound:
+                    tgt.vx = -tgt.vx
+                    tgt.x = self._carrier_x + math.copysign(bound, tgt.x - self._carrier_x)
+                if is_omni:
+                    if abs(tgt.y - self._carrier_y) > bound:
+                        tgt.vy = -tgt.vy
+                        tgt.y = self._carrier_y + math.copysign(bound, tgt.y - self._carrier_y)
+                else:
+                    if (tgt.y - self._carrier_y) < 0.8 or (tgt.y - self._carrier_y) > bound:
+                        tgt.vy = -tgt.vy
+                        tgt.y = _clamp(tgt.y, self._carrier_y + 0.8, self._carrier_y + bound)
 
         # 3. 舵机往复扫掠（-60° ~ +60°）与全向旋转雷达推进
         next_az = self._servo_az_deg + self._servo_dir * 6.0
@@ -699,7 +769,7 @@ class HardwareSimServer:
         cy_sin = math.sin(yaw_rad)
 
         out: list[tuple[int, float, float, float, float, float, float, bool]] = []
-        for tgt in self._targets:
+        for tgt in (*self._targets, *self._deception_targets):
             dx = tgt.x - self._carrier_x
             dy = tgt.y - self._carrier_y
             bx = dx * cy_cos - dy * cy_sin
@@ -1043,6 +1113,7 @@ _PROTOCOL_ENCODERS: dict[str, Callable[[HardwareSimServer], bytes]] = {
     "marine_spoke": HardwareSimServer._encode_marine_spoke_locked,
     "asterix_cat048": HardwareSimServer._encode_asterix_cat048_locked,
     "adsb_beast": HardwareSimServer._encode_adsb_beast_locked,
+    "ew_deception": HardwareSimServer._encode_ti_mmwave_locked,
 }
 
 

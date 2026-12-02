@@ -5309,6 +5309,105 @@ def test_stage3_asterix_full_and_adsb_beast() -> None:
     ok("Stage 3 S3-3：ASTERIX CAT048 高位 FRN 与 ADS-B Mode-S Beast 30005 闭环")
 
 
+def test_stage3_ew_deception_sil_and_high_throughput() -> None:
+    """Stage 3 S3-4：外部双 TCP Socket 异步电子战欺骗 SIL 闭环与 2000 目标高通量 UI 渲染。"""
+    import math
+    import socket
+    from PyQt5.QtWidgets import QApplication
+    from radarscope.core.model import Capabilities, RadarFrame, Target
+    from radarscope.ui.bscope import BScopeWidget
+    from radarscope.ui.ppi import PPIWidget
+    from tools.bench import bench_high_throughput_ui
+    from tools.eval_sil import run_ew_deception_sil
+    from tools.hardware_sim import HardwareSimServer
+
+    # 1. HardwareSimServer("ew_deception") 外部真实 TCP 协议发包与真值/欺骗目标隔离
+    srv_probe = HardwareSimServer(
+        protocol="ew_deception",
+        transport="tcp",
+        port=0,
+        rate_hz=20.0,
+        station_x=-2.0,
+        station_y=0.0,
+        station_bearing_deg=0.0,
+    )
+    srv_probe.start()
+    try:
+        rx = bytearray()
+        with socket.create_connection(("127.0.0.1", srv_probe.bound_port), timeout=2.0) as sock:
+            sock.settimeout(0.5)
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl and len(rx) < 64:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                rx.extend(chunk)
+        assert b"\x02\x01\x04\x03\x06\x05\x08\x07" in rx, "ew_deception 应通过真实 TI TLV 通道发送报文"
+        snap = srv_probe.truth_snapshot()
+        assert len(snap.get("targets", [])) >= 2
+        assert len(snap.get("deception_targets", [])) == 1
+    finally:
+        srv_probe.stop()
+
+    # 2. 双外部 TCP Socket 异步时间外推 + 多站交叉抗欺骗 SIL 闭环
+    res_ew = run_ew_deception_sil(duration_s=1.6)
+    assert res_ew["protocol"] == "ew_deception", res_ew
+    assert res_ew["frames"] >= 15, f"ew_deception 融合帧数不足: {res_ew}"
+    assert res_ew["bad_frames"] == 0, f"ew_deception 不应有错帧: {res_ew}"
+    assert res_ew["deception_recall"] == 1.0, f"单站 DRFM 欺骗假目标召回未达 1.0: {res_ew}"
+    assert res_ew["mean_fusion_err"] < 1.0, f"异步外推融合精度超标 (>=1.0m): {res_ew}"
+
+    # 3. 2000 目标 + 360x256 矩阵高通量 PPIWidget / BScopeWidget 无头渲染与基准测试
+    _app = QApplication.instance() or QApplication([])
+    caps = Capabilities(
+        name="HighThroughput", form="omni", has_scan=True, has_azimuth=True,
+        has_targets=True, has_velocity=True, az_fov=360.0, range_min=0.5, range_max=100.0,
+    )
+    rng = np.random.default_rng(2026)
+    az_ax = np.radians(np.linspace(-180.0, 180.0, 360, endpoint=False, dtype=np.float32))
+    r_ax = np.linspace(0.5, 100.0, 256, dtype=np.float32)
+    scan = rng.uniform(0.0, 0.35, size=(360, 256)).astype(np.float32)
+    tracks = [
+        Target(
+            x=float(rng.uniform(-75.0, 75.0)),
+            y=float(rng.uniform(-75.0, 75.0)),
+            vx=float(rng.uniform(-8.0, 8.0)),
+            vy=float(rng.uniform(-8.0, 8.0)),
+            snr=0.75,
+            tid=i + 1,
+            locked=(i == 0),
+        )
+        for i in range(2000)
+    ]
+    fr = RadarFrame(timestamp=time.monotonic(), scan=scan, az_axis=az_ax, r_axis=r_ax, targets=tracks)
+
+    ppi = PPIWidget()
+    ppi.resize(520, 520)
+    ppi.set_capabilities(caps)
+    ppi.push_frame(fr, tracks)
+    img_ppi = ppi.grab().toImage()
+    assert not img_ppi.isNull() and img_ppi.width() > 0
+
+    bs = BScopeWidget()
+    bs.resize(520, 260)
+    bs.set_capabilities(caps)
+    bs.push_frame(fr, tracks)
+    img_bs = bs.grab().toImage()
+    assert not img_bs.isNull() and img_bs.width() > 0
+    ppi.close()
+    bs.close()
+
+    ui_rows = bench_high_throughput_ui(n_targets=2000, n_az=360, n_rng=256)
+    assert len(ui_rows) == 2, f"bench_high_throughput_ui 应返回 PPI 与 BScope 两项耗时: {ui_rows}"
+    for label, ms in ui_rows:
+        assert math.isfinite(ms) and 0.0 < ms < 35.0, f"千点 UI 渲染耗时超预算 (>=35ms): {label}={ms:.2f}ms"
+
+    ok("Stage 3 S3-4：外部多站异步电子战欺骗 SIL 闭环与 2000 目标高通量 UI 基准")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -5343,7 +5442,8 @@ def main() -> int:
                test_final_hardening_m1_to_m6,
                test_stage3_auto_acquire_and_async_fusion,
                test_stage3_marine_spoke_and_sil,
-               test_stage3_asterix_full_and_adsb_beast):
+               test_stage3_asterix_full_and_adsb_beast,
+               test_stage3_ew_deception_sil_and_high_throughput):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0
