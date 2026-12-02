@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import atan2, cos, degrees, hypot, radians, sin, pi
 
 import numpy as np
@@ -133,13 +133,15 @@ class FusionEngine:
 
     def __init__(self, n_az: int = 360, n_rng: int = 200,
                  range_min: float = 0.15, range_max: float = 10.0,
-                 rate: float = 20.0, stale_s: float = 2.0) -> None:
+                 rate: float = 20.0, stale_s: float = 2.0,
+                 async_extrapolate: bool = True) -> None:
         self.n_az = n_az
         self.n_rng = n_rng
         self.range_min = range_min
         self.range_max = range_max
         self.rate = rate
         self.stale_s = stale_s
+        self.async_extrapolate: bool = bool(async_extrapolate)
 
         # ---- 目标级融合参数 ----
         #: 融合方式："point" 点级矩阵拼接 + 交会；"track" 各站独立检测跟踪后航迹级加权融合
@@ -234,6 +236,17 @@ class FusionEngine:
         )
         return key != child.lut_key
 
+    @staticmethod
+    def _extrapolate_target(t: Target, age: float) -> Target:
+        """基于常速度模型将子站目标外推 age 秒，返回轻量副本而不修改原始缓存。"""
+        if age <= 0.0 or (abs(t.vx) < 1e-12 and abs(t.vy) < 1e-12):
+            return t
+        return replace(
+            t,
+            x=float(t.x) + float(t.vx) * age,
+            y=float(t.y) + float(t.vy) * age,
+        )
+
     # ------------------------------------------------------------------ #
     def poll(self) -> RadarFrame | None:
         now = time.monotonic()
@@ -267,7 +280,7 @@ class FusionEngine:
         for c in self._children:
             if not c.spec.enabled or c.frame is None:
                 continue
-            age = now - c.last_frame_t
+            age = max(0.0, now - c.last_frame_t)
             if age > self.stale_s:
                 continue                                  # 数据太旧，不参与本次融合
 
@@ -284,10 +297,11 @@ class FusionEngine:
                         np.maximum.at(flat, idx, v)
 
             for t in f.targets:
-                gx, gy = local_to_global(t.x, t.y, c.spec)
+                tt = self._extrapolate_target(t, age) if (self.async_extrapolate and age > 0.0) else t
+                gx, gy = local_to_global(tt.x, tt.y, c.spec)
                 # 记下"本地角"，交会时要用原始角度而不是换算后的坐标：
                 # 坐标里已经混进了距离误差，角度才是方位线真正的信息
-                obs.append((c.spec, t, degrees(atan2(t.x, t.y)), gx, gy))
+                obs.append((c.spec, tt, degrees(atan2(tt.x, tt.y)), gx, gy))
 
         if self.fusion_mode == "track":
             fused_targets = self.fuse_tracks(now)
@@ -373,12 +387,15 @@ class FusionEngine:
         for c in self._children:
             if not c.spec.enabled or c.frame is None:
                 continue
-            if t_now - c.last_frame_t > self.stale_s:
+            age = max(0.0, t_now - c.last_frame_t)
+            if age > self.stale_s:
                 continue
             f = c.frame
             dets = list(f.targets)
             if not dets and f.has_scan:
                 dets = pipeline.detect_targets(f, threshold=0.25, max_targets=12, cfar_mode="auto")
+            if self.async_extrapolate and age > 0.0 and dets:
+                dets = [self._extrapolate_target(t, age) for t in dets]
             dt = (t_now - c.prev_ts) if c.prev_ts else 0.05
             c.prev_ts = t_now
             tracks = c.tracker.update(dets, max(0.01, min(1.0, dt)))

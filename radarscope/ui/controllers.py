@@ -1176,8 +1176,13 @@ class AlarmBarController:
 
     def _update_zone_geometry(self, rule_id: str, cx: float, cy: float, r: float) -> None:
         """在 PPI 上拖拽移动或调整半径后，将新位置/半径写回 rules.json。"""
-        def _mut(entry: dict, _cur) -> None:
-            entry["params"] = {"cx": round(cx, 3), "cy": round(cy, 3), "r": round(max(0.2, r), 3)}
+        def _mut(entry: dict, cur) -> None:
+            cur_p = (cur.params or {}) if cur is not None else {}
+            prev_p = dict(entry.get("params") or cur_p)
+            new_p: dict = {"cx": round(cx, 3), "cy": round(cy, 3), "r": round(max(0.2, r), 3)}
+            if "auto_acquire" in prev_p or "auto_acquire" in cur_p:
+                new_p["auto_acquire"] = bool(prev_p.get("auto_acquire", cur_p.get("auto_acquire", False)))
+            entry["params"] = new_p
             entry["enabled"] = True
 
         cur = self._upsert_user_rule(rule_id, _mut)
@@ -1190,8 +1195,13 @@ class AlarmBarController:
         if len(clean_pts) < 3:
             return
 
-        def _mut(entry: dict, _cur) -> None:
-            entry["params"] = {"points": clean_pts}
+        def _mut(entry: dict, cur) -> None:
+            cur_p = (cur.params or {}) if cur is not None else {}
+            prev_p = dict(entry.get("params") or cur_p)
+            new_p: dict = {"points": clean_pts}
+            if "auto_acquire" in prev_p or "auto_acquire" in cur_p:
+                new_p["auto_acquire"] = bool(prev_p.get("auto_acquire", cur_p.get("auto_acquire", False)))
+            entry["params"] = new_p
             entry["enabled"] = True
 
         cur = self._upsert_user_rule(rule_id, _mut)
@@ -1224,7 +1234,14 @@ class AlarmBarController:
         entry = cur_rule.to_dict()
         entry["name"] = vals["name"]
         entry["level"] = vals["level"]
-        entry["params"] = {"cx": vals["cx"], "cy": vals["cy"], "r": vals["r"]}
+        params = dict(entry.get("params") or {})
+        params.update({
+            "cx": vals["cx"],
+            "cy": vals["cy"],
+            "r": vals["r"],
+            "auto_acquire": bool(vals.get("auto_acquire", False)),
+        })
+        entry["params"] = params
         entry["enabled"] = True
         data["rules"] = [r for r in rules if str(r.get("id")) != rule_id] + [entry]
         self._write_user_rules_doc(data)

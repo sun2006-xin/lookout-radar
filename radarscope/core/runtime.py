@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import cpa, pipeline
-from .alarm import AlarmEngine, DEFAULT_RULES
+from .alarm import AlarmEngine, DEFAULT_RULES, extract_auto_acquire_zones
 from .calibration import CarrierPose, SweepCalib
 from .driver import RadarDriver, get_driver
 from .forwarder import Forwarder
@@ -169,7 +169,8 @@ class RadarEngineRuntime:
                         cfar_mode=self.cfar_mode,
                     )
 
-        tracks = self.tracker.update(f.targets, dt)
+        auto_acq_zones = extract_auto_acquire_zones(getattr(self.alarm, "rules", ()))
+        tracks = self.tracker.update(f.targets, dt, auto_acquire_zones=auto_acq_zones)
         active_suppressed = suppressed_centers or (
             self.clutter_map.suppressed_centers() if self.clutter_map.enabled and is_beam_spoke else []
         )

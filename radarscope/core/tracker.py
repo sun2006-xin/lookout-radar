@@ -16,7 +16,34 @@ from typing import Iterable
 
 import numpy as np
 
+from .alarm import point_in_polygon
 from .model import Target
+
+
+def _in_auto_acquire_zones(x: float, y: float, zones: list[dict] | None) -> bool:
+    """判断坐标 (x, y) 是否落入任一 auto_acquire 圆形或多边形防区内。"""
+    if not zones:
+        return False
+    for z in zones:
+        if not isinstance(z, dict):
+            continue
+        if z.get("enabled") is False:
+            continue
+        kind = str(z.get("kind") or ("poly_zone" if "points" in z else "zone"))
+        if kind == "zone":
+            try:
+                cx = float(z.get("cx", 0.0))
+                cy = float(z.get("cy", 0.0))
+                r = float(z.get("r", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if r > 0.0 and hypot(x - cx, y - cy) <= r:
+                return True
+        elif kind == "poly_zone":
+            pts = z.get("points") or []
+            if len(pts) >= 3 and point_in_polygon(x, y, pts):
+                return True
+    return False
 
 
 def linear_sum_assignment_min(cost: np.ndarray) -> tuple[list[int], list[int]]:
@@ -394,7 +421,13 @@ class Tracker:
         rows, cols = linear_sum_assignment_min(cost)
         return [(ti, di) for ti, di in zip(rows, cols) if cost[ti, di] < big * 0.5]
 
-    def update(self, detections: list[Target], dt: float, locked_id: int = -1) -> list[Target]:
+    def update(
+        self,
+        detections: list[Target],
+        dt: float,
+        locked_id: int = -1,
+        auto_acquire_zones: list[dict] | None = None,
+    ) -> list[Target]:
         # 放宽到 10s 以支持 24 RPM（2.5s/圈）等慢速机械扫描雷达的跨圈预测
         dt = max(1e-3, min(dt, 10.0))
 
@@ -476,8 +509,11 @@ class Tracker:
             st.hits_hist.append(True)
             if sum(1 for h in st.hits_hist if h) >= self.confirm_hits:
                 trk.tentative = False
+            elif trk.tentative and _in_auto_acquire_zones(trk.x, trk.y, auto_acquire_zones):
+                trk.tentative = False
+                st.hits_hist = deque([True] * self.confirm_hits, maxlen=self.confirm_window)
 
-        # ---- 新目标起批（遵循 M/N 确认门限；confirm_hits==1 时首帧即正式建轨） ----
+        # ---- 新目标起批（遵循 M/N 确认门限；confirm_hits==1 或命中 auto_acquire 防区时首帧即正式建轨） ----
         for di, det in enumerate(detections):
             if di in used_d:
                 continue
@@ -485,8 +521,11 @@ class Tracker:
             self._next_id += 1
             det.age = 1
             det.missed = 0.0
-            det.tentative = self.confirm_hits > 1
+            in_auto = _in_auto_acquire_zones(det.x, det.y, auto_acquire_zones)
+            det.tentative = (self.confirm_hits > 1) and not in_auto
             st = self._make_internal(det)
+            if in_auto and self.confirm_hits > 1:
+                st.hits_hist = deque([True] * self.confirm_hits, maxlen=self.confirm_window)
             self._states[det.tid] = st
             self._sync_track_from_state(det, st)
             self.tracks.append(det)

@@ -13,9 +13,10 @@ import json
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMessageBox, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
+    QVBoxLayout,
 )
 
 from ..core.alarm import PARAM_HINTS, AlarmEngine, AlarmRule
@@ -62,12 +63,16 @@ class ZoneEditDialog(QDialog):
         self.sp_r.setSuffix(" m")
         self.sp_r.setValue(max(0.2, float(p.get("r", 1.5))))
 
+        self.chk_auto_acquire = QCheckBox("进入防区自动捕获 (立即起批)")
+        self.chk_auto_acquire.setChecked(bool(p.get("auto_acquire", False)))
+
         form = QFormLayout()
         form.addRow("名称", self.ed_name)
         form.addRow("告警级别", self.cb_level)
         form.addRow("中心 X", self.sp_cx)
         form.addRow("中心 Y", self.sp_cy)
         form.addRow("半径 R", self.sp_r)
+        form.addRow("", self.chk_auto_acquire)
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("保存")
@@ -86,6 +91,7 @@ class ZoneEditDialog(QDialog):
             "cx": round(float(self.sp_cx.value()), 3),
             "cy": round(float(self.sp_cy.value()), 3),
             "r": round(float(self.sp_r.value()), 3),
+            "auto_acquire": bool(self.chk_auto_acquire.isChecked()),
         }
 
 

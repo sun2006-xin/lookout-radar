@@ -4628,6 +4628,224 @@ def test_final_hardening_m1_to_m6() -> None:
     ok("M2/M4/M5/M6 及顺手打磨项回归")
 
 
+def test_stage3_auto_acquire_and_async_fusion() -> None:
+    """Stage 3 S3-1：auto_acquire 防区单帧强起批闭环 + 持久化保留 + 多站异步时间外推。"""
+    import json
+    import os
+    from math import hypot
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
+    from PyQt5.QtWidgets import QApplication
+
+    from radarscope.core.alarm import extract_auto_acquire_zones
+    from radarscope.core.driver import _REGISTRY, RadarDriver, register
+    from radarscope.core.fusion import FusionEngine, SensorSpec, global_to_local
+    from radarscope.core.runtime import RadarEngineRuntime
+    from radarscope.core.tracker import Tracker
+    from radarscope.ui.mainwindow import MainWindow
+    from radarscope.ui.rulesdialog import ZoneEditDialog
+
+    # 1. extract_auto_acquire_zones & Tracker 单帧强起批（圆区 / 多边形区 / 后续入区转正）
+    rules = [
+        AlarmRule("z_acq", "捕获圆区", "zone", {"cx": 0.0, "cy": 5.0, "r": 1.5, "auto_acquire": True}, enabled=True),
+        AlarmRule("pz_acq", "捕获多边形", "poly_zone", {
+            "points": [[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0]],
+            "auto_acquire": True,
+        }, enabled=True),
+        AlarmRule("z_off", "禁用捕获区", "zone", {"cx": -5.0, "cy": 5.0, "r": 1.5, "auto_acquire": True}, enabled=False),
+        AlarmRule("z_norm", "普通警戒区", "zone", {"cx": -5.0, "cy": 5.0, "r": 1.5, "auto_acquire": False}, enabled=True),
+    ]
+    acq_zones = extract_auto_acquire_zones(rules)
+    assert len(acq_zones) == 2, f"应仅提取 2 个启用且开启 auto_acquire 的防区，实际 {acq_zones}"
+
+    trk = Tracker(confirm_hits=3, confirm_window=4)
+    out1 = trk.update([
+        Target(x=-5.0, y=5.0, snr=0.9),   # 圈外（普通/禁用区）
+        Target(x=0.2, y=5.1, snr=0.9),    # 落入 auto_acquire 圆区
+        Target(x=5.0, y=5.0, snr=0.9),    # 落入 auto_acquire 多边形区
+    ], dt=0.1, auto_acquire_zones=acq_zones)
+    by_x = sorted(out1, key=lambda t: t.x)
+    assert len(by_x) == 3
+    assert by_x[0].tentative is True, "confirm_hits=3 下圈外新目标首帧应为 tentative=True"
+    assert by_x[1].tentative is False, "落入 auto_acquire 圆区新目标首帧应立即 tentative=False"
+    assert by_x[2].tentative is False, "落入 auto_acquire 多边形区新目标首帧应立即 tentative=False"
+
+    # 圈外试探航迹在下一帧进入 auto_acquire 防区时立即转正，且原已确认航迹不退回 tentative
+    out2 = trk.update([
+        Target(x=-0.3, y=5.0, snr=0.9),   # 原 (-5, 5) 未确认目标，调到 gate 内需先一步步进入，测试近距离入区：
+        Target(x=0.2, y=5.1, snr=0.9),
+        Target(x=5.0, y=5.0, snr=0.9),
+    ], dt=0.1, auto_acquire_zones=acq_zones)
+    assert all(not t.tentative for t in out2 if hypot(t.x - 0.2, t.y - 5.1) < 0.5 or hypot(t.x - 5.0, t.y - 5.0) < 0.5)
+
+    trk_enter = Tracker(confirm_hits=3, confirm_window=4)
+    t_out = trk_enter.update([Target(x=0.0, y=3.2, snr=0.9)], dt=0.1, auto_acquire_zones=acq_zones)
+    assert len(t_out) == 1 and t_out[0].tentative is True, "圆区外首帧应为 tentative=True"
+    t_in = trk_enter.update([Target(x=0.0, y=4.0, snr=0.9)], dt=0.1, auto_acquire_zones=acq_zones)
+    assert len(t_in) == 1 and t_in[0].tentative is False, "未确认航迹第 2 帧进入 auto_acquire 防区应立即转正"
+
+    # RadarEngineRuntime.step 透传 auto_acquire_zones
+    class _AcqStub(RadarDriver):
+        id = "_s3_acq_stub"
+        label = "S3 Acq Stub"
+        def capabilities(self) -> Capabilities:
+            return Capabilities(name="S3Acq", has_targets=True, range_max=20.0)
+        def open(self, **kwargs) -> None:
+            pass
+        def read(self) -> RadarFrame | None:
+            return RadarFrame(timestamp=1.0, targets=[Target(x=0.0, y=5.0, snr=0.9)])
+        def close(self) -> None:
+            pass
+
+    register(_AcqStub)
+    try:
+        rt = RadarEngineRuntime(driver_id="_s3_acq_stub")
+        rt.tracker.configure(confirm_hits=3, confirm_window=4)
+        rt.alarm.set_rules(rules)
+        rt.open()
+        rt.step()
+        assert len(rt.tracker.tracks) == 1 and rt.tracker.tracks[0].tentative is False, \
+            "RadarEngineRuntime.step 应透传 auto_acquire_zones 实现单帧强起批"
+        rt.close()
+    finally:
+        _REGISTRY.pop("_s3_acq_stub", None)
+
+    # 2. ZoneEditDialog 勾选持久化 + 拖拽几何保存不丢失 auto_acquire
+    app = QApplication.instance() or QApplication([])
+    r_edit = AlarmRule("zone_user_s3", "S3防区", "zone", {"cx": 0.0, "cy": 4.0, "r": 1.5, "auto_acquire": False})
+    dlg = ZoneEditDialog(r_edit)
+    assert dlg.chk_auto_acquire.isChecked() is False
+    dlg.chk_auto_acquire.setChecked(True)
+    vals = dlg.values()
+    assert vals.get("auto_acquire") is True, f"ZoneEditDialog.values 应包含 auto_acquire=True，实际 {vals}"
+
+    r_edit_true = AlarmRule("zone_user_s3b", "S3防区B", "zone", {"cx": 0.0, "cy": 4.0, "r": 1.5, "auto_acquire": True})
+    dlg2 = ZoneEditDialog(r_edit_true)
+    assert dlg2.chk_auto_acquire.isChecked() is True
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        mw = MainWindow()
+        try:
+            rules_p = Path(td) / "rules.json"
+            rules_p.write_text(json.dumps({
+                "rules": [
+                    {
+                        "id": "zone_user_s3_drag",
+                        "name": "拖拽圆防区",
+                        "kind": "zone",
+                        "level": "crit",
+                        "enabled": True,
+                        "params": {"cx": 1.0, "cy": 3.0, "r": 1.5, "auto_acquire": True},
+                    },
+                    {
+                        "id": "poly_user_s3_drag",
+                        "name": "拖拽多边形防区",
+                        "kind": "poly_zone",
+                        "level": "warn",
+                        "enabled": True,
+                        "params": {"points": [[1.0, 2.0], [3.0, 2.0], [3.0, 4.0], [1.0, 4.0]], "auto_acquire": True},
+                    },
+                ]
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            mw.alarm.save_path = rules_p
+            mw._load_rules()
+            mw._update_zone_geometry("zone_user_s3_drag", 2.5, 4.5, 2.0)
+            mw._update_poly_zone_geometry("poly_user_s3_drag", [[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]])
+
+            saved = json.loads(rules_p.read_text(encoding="utf-8"))["rules"]
+            z_saved = next(r for r in saved if r["id"] == "zone_user_s3_drag")
+            pz_saved = next(r for r in saved if r["id"] == "poly_user_s3_drag")
+            assert z_saved["params"].get("auto_acquire") is True and abs(z_saved["params"]["cx"] - 2.5) < 1e-3, \
+                f"拖拽圆形防区后丢失 auto_acquire：{z_saved}"
+            assert pz_saved["params"].get("auto_acquire") is True and abs(pz_saved["params"]["points"][0][0] - 2.0) < 1e-3, \
+                f"拖拽多边形防区后丢失 auto_acquire：{pz_saved}"
+
+            # MainWindow._on_frame 透传 auto_acquire_zones
+            mw.tracker.reset()
+            mw.tracker.configure(confirm_hits=3, confirm_window=4)
+            mw.caps = Capabilities(name="S3", has_targets=True, range_max=20.0)
+            mw._on_frame(RadarFrame(
+                timestamp=time.monotonic(),
+                targets=[Target(x=2.5, y=4.5, snr=0.9)],
+            ))
+            assert len(mw.tracker.tracks) == 1 and mw.tracker.tracks[0].tentative is False, \
+                "MainWindow._on_frame 应透传 auto_acquire_zones 实现单帧强起批"
+        finally:
+            mw.close()
+            mw.deleteLater()
+
+    # 3. 多站异步时间外推（点级 poll 与航迹级 fuse_tracks）
+    class _NoopDev:
+        def read(self):
+            return None
+        def close(self):
+            pass
+
+    s1 = SensorSpec("S1", x=-2.0, y=0.0, bearing_deg=0.0, fov_deg=120.0)
+    s2 = SensorSpec("S2", x=2.0, y=0.0, bearing_deg=0.0, fov_deg=120.0)
+    true_x, true_y = 2.0, 6.0
+    vx, vy = 10.0, 0.0
+    # S1 在 0.4s 前观测到高速横穿目标（当时目标位于 (-2.0, 6.0)），S2 在当前时刻观测到 (2.0, 6.0)
+    s1_lx, s1_ly = global_to_local(true_x - vx * 0.4, true_y - vy * 0.4, s1)
+    s2_lx, s2_ly = global_to_local(true_x, true_y, s2)
+
+    def _run_fusion_case(async_extrapolate: bool, use_track_mode: bool = False) -> tuple[list[Target], Target]:
+        eng = FusionEngine(rate=100.0, async_extrapolate=async_extrapolate)
+        eng.cluster_m = 5.0
+        eng.triangulate = False
+        eng.attach(s1, _NoopDev())
+        eng.attach(s2, _NoopDev())
+        t_now = time.monotonic()
+        orig_t1 = Target(x=s1_lx, y=s1_ly, vx=vx, vy=vy, snr=0.9)
+        orig_t2 = Target(x=s2_lx, y=s2_ly, vx=vx, vy=vy, snr=0.9)
+        eng._children[0].frame = RadarFrame(timestamp=t_now - 0.4, targets=[orig_t1])
+        eng._children[0].last_frame_t = t_now - 0.4
+        eng._children[1].frame = RadarFrame(timestamp=t_now, targets=[orig_t2])
+        eng._children[1].last_frame_t = t_now
+        if use_track_mode:
+            eng.fusion_mode = "track"
+            res = eng.fuse_tracks(now=t_now)
+        else:
+            eng._t_last = 0.0
+            fr = eng.poll()
+            assert fr is not None
+            res = fr.targets
+        return res, orig_t1
+
+    pts_on, orig_t1_on = _run_fusion_case(True, use_track_mode=False)
+    pts_off, _ = _run_fusion_case(False, use_track_mode=False)
+    assert abs(orig_t1_on.x - s1_lx) < 1e-9, "外推不得原地修改 c.frame.targets 缓存"
+    assert len(pts_on) == 1 and pts_on[0].views == 2
+    err_on = hypot(pts_on[0].x - true_x, pts_on[0].y - true_y)
+    err_off = hypot(pts_off[0].x - true_x, pts_off[0].y - true_y)
+    assert err_on < 0.5 and err_off >= 1.8 and err_on < err_off * 0.3, \
+        f"点级异步外推精度未达预期: err_on={err_on:.3f}m, err_off={err_off:.3f}m"
+
+    trks_on, orig_t1_trk = _run_fusion_case(True, use_track_mode=True)
+    trks_off, _ = _run_fusion_case(False, use_track_mode=True)
+    assert abs(orig_t1_trk.x - s1_lx) < 1e-9, "fuse_tracks 外推不得原地修改 c.frame.targets 缓存"
+    assert len(trks_on) == 1
+    trk_err_on = hypot(trks_on[0].x - true_x, trks_on[0].y - true_y)
+    trk_err_off = hypot(trks_off[0].x - true_x, trks_off[0].y - true_y)
+    assert trk_err_on < 0.5 and trk_err_off >= 1.8, \
+        f"航迹级异步外推精度未达预期: trk_err_on={trk_err_on:.3f}m, trk_err_off={trk_err_off:.3f}m"
+
+    # 静止目标零副作用
+    eng_static = FusionEngine(rate=100.0, async_extrapolate=True)
+    eng_static.attach(s1, _NoopDev())
+    t_now_s = time.monotonic()
+    eng_static._children[0].frame = RadarFrame(timestamp=t_now_s - 0.5, targets=[Target(x=1.25, y=3.5, vx=0.0, vy=0.0)])
+    eng_static._children[0].last_frame_t = t_now_s - 0.5
+    eng_static._t_last = 0.0
+    fr_static = eng_static.poll()
+    assert fr_static is not None and len(fr_static.targets) == 1
+    assert abs(fr_static.targets[0].x - (1.25 + s1.x)) < 1e-6 and abs(fr_static.targets[0].y - 3.5) < 1e-6
+
+    del app
+    ok("Stage 3 S3-1：auto_acquire 防区闭环与多站异步时间外推")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -4659,7 +4877,8 @@ def main() -> int:
                test_bscope_and_engineering_ascope,
                test_ppi_persistence_trails_and_stc,
                test_sil_external_hardware_closed_loop,
-               test_final_hardening_m1_to_m6):
+               test_final_hardening_m1_to_m6,
+               test_stage3_auto_acquire_and_async_fusion):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

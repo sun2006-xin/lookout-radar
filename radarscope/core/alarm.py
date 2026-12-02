@@ -101,6 +101,38 @@ def point_in_polygon(px: float, py: float, points: list[list[float] | tuple[floa
     return inside
 
 
+def extract_auto_acquire_zones(rules: Iterable[AlarmRule]) -> list[dict[str, Any]]:
+    """提取已启用且开启 auto_acquire 的圆形/多边形防区定义。"""
+    zones: list[dict[str, Any]] = []
+    for r in rules or ():
+        if not getattr(r, "enabled", True):
+            continue
+        p = r.params or {}
+        if not bool(p.get("auto_acquire", False)):
+            continue
+        if r.kind == "zone":
+            try:
+                zones.append({
+                    "kind": "zone",
+                    "cx": float(p.get("cx", 0.0)),
+                    "cy": float(p.get("cy", 0.0)),
+                    "r": float(p.get("r", 1.0)),
+                })
+            except (TypeError, ValueError):
+                continue
+        elif r.kind == "poly_zone":
+            pts: list[list[float]] = []
+            for pt in (p.get("points") or []):
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    try:
+                        pts.append([float(pt[0]), float(pt[1])])
+                    except (TypeError, ValueError):
+                        continue
+            if len(pts) >= 3:
+                zones.append({"kind": "poly_zone", "points": pts})
+    return zones
+
+
 def merge_rules(*groups: Iterable[AlarmRule]) -> list[AlarmRule]:
     """合并多组规则，同 id 后者覆盖前者，保持首次出现的顺序。
 

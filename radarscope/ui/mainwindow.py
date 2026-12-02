@@ -28,7 +28,7 @@ from ..core.aisfeed import AisFeed
 from ..core.calibration import CarrierPose, SweepCalib
 from ..core.forwarder import Forwarder
 from ..core.nmea_nav import NmeaOwnShip
-from ..core.alarm import DEFAULT_RULES, AlarmEngine, merge_rules, rules_from_json
+from ..core.alarm import DEFAULT_RULES, AlarmEngine, extract_auto_acquire_zones, merge_rules, rules_from_json
 from ..core.maptiles import resolve_provider
 from .. import drivers as _builtin_drivers  # noqa: F401  保证单独实例化 MainWindow 也能注册内置驱动
 from ..core.driver import available_drivers
@@ -1746,7 +1746,8 @@ class MainWindow(ConnectionController, ExportController,
             self.tracker.max_missed_s = max(2.5, 1.6 * float(period))
             self.table.set_period(float(period))
 
-        tracks = self.tracker.update(f.targets, dt, -1)
+        auto_acq_zones = extract_auto_acquire_zones(getattr(self.alarm, "rules", ()))
+        tracks = self.tracker.update(f.targets, dt, -1, auto_acquire_zones=auto_acq_zones)
         suppressed_centers = f.meta.get("_suppressed_centers") if isinstance(f.meta, dict) else None
         if suppressed_centers:
             self._prune_static_tracks(suppressed_centers)
