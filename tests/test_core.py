@@ -5409,6 +5409,36 @@ def test_stage3_ew_deception_sil_and_high_throughput() -> None:
     assert res_ew["deception_precision"] == 1.0, f"欺骗判别精准率未达 1.0: {res_ew}"
     assert res_ew["mean_fusion_err"] < 1.0, f"异步外推融合精度超标 (>=1.0m): {res_ew}"
 
+    # 2b. FusionEngine.poll() 在低频轮询下必须追平子驱动 _pending 队列最新帧
+    from collections import deque as _deque
+    from radarscope.core.fusion import FusionEngine, SensorSpec
+
+    class _PendingDev:
+        def __init__(self) -> None:
+            t0 = time.monotonic()
+            self._first = RadarFrame(timestamp=t0, targets=[Target(x=0.0, y=5.0, snr=0.9)])
+            self._pending = _deque([
+                RadarFrame(timestamp=t0, targets=[Target(x=1.0, y=5.0, snr=0.9)]),
+                RadarFrame(timestamp=t0, targets=[Target(x=2.5, y=5.0, snr=0.9)]),
+            ])
+
+        def read(self):
+            if self._first is not None:
+                f = self._first
+                self._first = None
+                return f
+            return self._pending.popleft() if self._pending else None
+
+        def close(self) -> None:
+            pass
+
+    eng_drain = FusionEngine(rate=100.0)
+    eng_drain.attach(SensorSpec(name="P", x=0.0, y=0.0, bearing_deg=0.0, fov_deg=120.0, range_max=20.0), _PendingDev())
+    fr_drain = eng_drain.poll()
+    assert fr_drain is not None and len(fr_drain.targets) == 1
+    assert abs(fr_drain.targets[0].x - 2.5) < 1e-6, f"FusionEngine 应追平 _pending 最新帧: {fr_drain.targets}"
+    assert not eng_drain._children[0].dev._pending and eng_drain._children[0].frames == 3
+
     # 3. 2000 目标 + 360x256 矩阵高通量 PPIWidget / BScopeWidget 无头渲染与基准测试
     _app = QApplication.instance() or QApplication([])
     caps = Capabilities(

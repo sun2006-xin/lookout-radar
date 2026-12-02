@@ -298,7 +298,10 @@ def run_ew_deception_sil(
             time.sleep(0.005)
 
         eval_dl = time.monotonic() + max(0.2, float(duration_s))
-        while time.monotonic() < eval_dl:
+        hard_dl = eval_dl + 2.0
+        while time.monotonic() < hard_dl:
+            if len(fusion_errs) >= 16 and time.monotonic() >= eval_dl:
+                break
             frame = eng.poll()
             if frame is None:
                 time.sleep(0.004)

@@ -255,6 +255,14 @@ class FusionEngine:
         for c in self._children:
             try:
                 f = c.dev.read()
+                drained = 0
+                # 仅在子驱动本地已有已解包队列 (_pending) 时非阻塞追平最新帧，避免低频融合轮询积压陈旧观测破坏时间外推
+                while f is not None and getattr(c.dev, "_pending", None) and drained < 32:
+                    nxt = c.dev.read()
+                    if nxt is None:
+                        break
+                    f = nxt
+                    drained += 1
             except Exception as exc:
                 c.errors += 1
                 c.last_err = f"{type(exc).__name__}: {exc}"
@@ -262,8 +270,8 @@ class FusionEngine:
             if f is not None:
                 c.frame = f
                 c.last_frame_t = now
-                c.frames += 1
-                c.fps_n += 1
+                c.frames += 1 + drained
+                c.fps_n += 1 + drained
                 if now - c.fps_t >= 1.0:
                     c.fps = c.fps_n / (now - c.fps_t)
                     c.fps_n = 0
