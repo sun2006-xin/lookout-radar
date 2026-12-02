@@ -35,6 +35,7 @@ from radarscope.core.wire_encoders import (
     encode_ld19_packet,
     encode_ld2450_frame,
     encode_mcu_polar_frame,
+    encode_navico_spoke_packet,
     encode_ti_tlv_packet,
     parse_host_command,
 )
@@ -88,8 +89,15 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
 
 
+_NAVICO_CMD_LEN: dict[bytes, int] = {
+    b"\x00\xc1": 3,
+    b"\x01\xc1": 6,
+    b"\x04\xc1": 10,
+}
+
+
 def _extract_commands(buf: bytearray, flush_incomplete_text: bool = False) -> list[bytes]:
-    """从字节流缓冲中切出文本命令（换行结束）与 AA 55 MCU 二进制控制帧。"""
+    """从字节流缓冲中切出文本命令（换行结束）、Navico 二进制命令与 AA 55 MCU 控制帧。"""
     cmds: list[bytes] = []
     while buf:
         if buf.startswith(b"\xaa\x55"):
@@ -106,19 +114,37 @@ def _extract_commands(buf: bytearray, flush_incomplete_text: bool = False) -> li
             del buf[:total]
             continue
 
+        nav_len = _NAVICO_CMD_LEN.get(bytes(buf[:2])) if len(buf) >= 2 else None
+        if nav_len is not None:
+            if len(buf) < nav_len:
+                break
+            cmds.append(bytes(buf[:nav_len]))
+            del buf[:nav_len]
+            continue
+
         nl = buf.find(b"\n")
-        mcu = buf.find(b"\xaa\x55")
-        if nl >= 0 and (mcu < 0 or nl < mcu):
+        bin_positions = [
+            pos for pos in (
+                buf.find(b"\xaa\x55"),
+                buf.find(b"\x00\xc1"),
+                buf.find(b"\x01\xc1"),
+                buf.find(b"\x04\xc1"),
+            ) if pos >= 0
+        ]
+        bin_pos = min(bin_positions) if bin_positions else -1
+        if nl >= 0 and (bin_pos < 0 or nl < bin_pos):
             line = bytes(buf[: nl + 1]).strip()
             del buf[: nl + 1]
             if line:
                 cmds.append(line)
-        elif mcu > 0:
-            chunk = bytes(buf[:mcu]).strip()
-            del buf[:mcu]
+        elif bin_pos > 0:
+            chunk = bytes(buf[:bin_pos]).strip()
+            del buf[:bin_pos]
             if chunk:
                 cmds.append(chunk)
         elif flush_incomplete_text:
+            if len(buf) == 1 and buf[0] in (0x00, 0x01, 0x04):
+                break
             chunk = bytes(buf).strip()
             buf.clear()
             if chunk:
@@ -206,17 +232,28 @@ class HardwareSimServer:
         self._servo_az_deg: float = -60.0
         self._servo_dir: int = 1
         self._ld19_az_deg: float = 0.0
+        self._marine_az_deg: float = 0.0
+        self._marine_scan_no: int = 0
 
-        self._targets: list[_SimTarget] = [
-            _SimTarget("T1", 1, 1.2, 2.5, 0.8, 0.35, -0.12, 0.85),
-            _SimTarget("T2", 2, -1.6, 3.8, 1.2, 0.18, 0.25, 0.68),
-            _SimTarget("T3", 3, 2.2, 4.6, 0.5, -0.30, 0.08, 0.52),
-        ]
-        self._wall_clutter: tuple[tuple[float, float, float, float], ...] = (
-            (-2.5, 5.4, 0.0, 0.52),
-            (0.9, 5.5, 0.0, 0.58),
-            (2.8, 5.1, 0.0, 0.48),
-        )
+        if self.protocol == "marine_spoke":
+            self._range_max = 120.0
+            self._targets = [
+                _SimTarget("Ship-1", 1, 22.0, 38.0, 0.0, 1.8, -0.9, 0.92),
+                _SimTarget("Ship-2", 2, -40.0, 46.0, 0.0, 1.4, 1.5, 0.90),
+                _SimTarget("Ship-3", 3, 32.0, -52.0, 0.0, -1.6, 1.2, 0.88),
+            ]
+            self._wall_clutter = ()
+        else:
+            self._targets = [
+                _SimTarget("T1", 1, 1.2, 2.5, 0.8, 0.35, -0.12, 0.85),
+                _SimTarget("T2", 2, -1.6, 3.8, 1.2, 0.18, 0.25, 0.68),
+                _SimTarget("T3", 3, 2.2, 4.6, 0.5, -0.30, 0.08, 0.52),
+            ]
+            self._wall_clutter = (
+                (-2.5, 5.4, 0.0, 0.52),
+                (0.9, 5.5, 0.0, 0.58),
+                (2.8, 5.1, 0.0, 0.48),
+            )
 
         # 传输句柄
         self._srv_sock: socket.socket | None = None
@@ -611,17 +648,23 @@ class HardwareSimServer:
 
         # 2. 运动目标推进与边界反射
         bound = max(4.0, self._range_max * 0.85)
+        is_omni = self.protocol == "marine_spoke"
         for tgt in self._targets:
             tgt.x += tgt.vx * dt
             tgt.y += tgt.vy * dt
             if abs(tgt.x - self._carrier_x) > bound:
                 tgt.vx = -tgt.vx
                 tgt.x = self._carrier_x + math.copysign(bound, tgt.x - self._carrier_x)
-            if (tgt.y - self._carrier_y) < 0.8 or (tgt.y - self._carrier_y) > bound:
-                tgt.vy = -tgt.vy
-                tgt.y = _clamp(tgt.y, self._carrier_y + 0.8, self._carrier_y + bound)
+            if is_omni:
+                if abs(tgt.y - self._carrier_y) > bound:
+                    tgt.vy = -tgt.vy
+                    tgt.y = self._carrier_y + math.copysign(bound, tgt.y - self._carrier_y)
+            else:
+                if (tgt.y - self._carrier_y) < 0.8 or (tgt.y - self._carrier_y) > bound:
+                    tgt.vy = -tgt.vy
+                    tgt.y = _clamp(tgt.y, self._carrier_y + 0.8, self._carrier_y + bound)
 
-        # 3. 舵机往复扫掠（-60° ~ +60°）与 LD19 全向扫掠推进
+        # 3. 舵机往复扫掠（-60° ~ +60°）与全向旋转雷达推进
         next_az = self._servo_az_deg + self._servo_dir * 6.0
         if next_az >= 60.0:
             self._servo_az_deg = 60.0
@@ -633,6 +676,7 @@ class HardwareSimServer:
             self._servo_az_deg = next_az
 
         self._ld19_az_deg = (self._ld19_az_deg + 36.0) % 360.0
+        self._marine_az_deg = (self._marine_az_deg + 36.0) % 360.0
 
     def _body_scatterers_locked(self) -> list[tuple[int, float, float, float, float, float, float, bool]]:
         """将世界坐标目标与静态杂波变换至本车体坐标系（需在锁内调用）。
@@ -801,6 +845,63 @@ class HardwareSimServer:
         polar = self._encode_mcu_servo_locked()
         return pose + polar
 
+    def _encode_marine_spoke_locked(self) -> bytes:
+        n_spokes = 18
+        n_bins = 512
+        range_max = max(10.0, self._range_max)
+        dr = range_max / float(n_bins - 1)
+        sigma_r = max(0.9, range_max * 0.01)
+        inv_2sr2 = 0.5 / (sigma_r * sigma_r)
+        scatterers = self._body_scatterers_locked()
+
+        sea_max_bin = min(n_bins, max(2, int(16.0 / dr)))
+        gain_scale = min(1.5, max(0.1, self._gain))
+        stc_scale = max(0.05, 1.0 - self._stc)
+        base_az = (self._marine_az_deg - 36.0) % 360.0
+        spokes: list[tuple[float, list[float]]] = []
+
+        for idx in range(n_spokes):
+            az_deg = (base_az + idx * 2.0) % 360.0
+            echoes = [0.0] * n_bins
+            for b in range(1, sea_max_bin):
+                r_b = b * dr
+                sea = 0.14 * math.exp(-r_b / 9.0) * (0.5 + 0.5 * self._rng.random()) * gain_scale * stc_scale
+                if sea > echoes[b]:
+                    echoes[b] = min(0.26, sea)
+
+            for _tid, bx, by, _bz, _bvx, _bvy, rcs, is_clutter in scatterers:
+                r_m = math.hypot(bx, by)
+                if r_m < 2.0 or r_m > range_max:
+                    continue
+                t_az = math.degrees(math.atan2(bx, by)) % 360.0
+                d_az = abs((t_az - az_deg + 180.0) % 360.0 - 180.0)
+                if d_az > 6.5:
+                    continue
+                beam_gain = math.exp(-0.5 * (d_az / 2.2) ** 2)
+                energy = min(1.0, self._effective_energy_locked(r_m, rcs, is_clutter) * beam_gain)
+                if energy < 0.05:
+                    continue
+                c_bin = int(round(r_m / dr))
+                span = max(3, int(math.ceil(3.5 * sigma_r / dr)))
+                b0 = max(1, c_bin - span)
+                b1 = min(n_bins - 1, c_bin + span)
+                for b in range(b0, b1 + 1):
+                    d_r = b * dr - r_m
+                    val = energy * math.exp(-(d_r * d_r) * inv_2sr2)
+                    if val > echoes[b]:
+                        echoes[b] = val
+
+            spokes.append((az_deg, echoes))
+
+        scan_start = self._marine_scan_no
+        self._marine_scan_no = (self._marine_scan_no + n_spokes) & 0xFFFF
+        return encode_navico_spoke_packet(
+            spokes,
+            range_m=range_max,
+            heading_deg=self._carrier_yaw_deg,
+            scan_start=scan_start,
+        )
+
     def _split_chunks(self, payload: bytes) -> list[bytes]:
         if not self.chunk_jitter or len(payload) <= 4:
             return [payload]
@@ -874,6 +975,7 @@ _PROTOCOL_ENCODERS: dict[str, Callable[[HardwareSimServer], bytes]] = {
     "ld19": HardwareSimServer._encode_ld19_locked,
     "mcu_servo": HardwareSimServer._encode_mcu_servo_locked,
     "mcu_car": HardwareSimServer._encode_mcu_car_locked,
+    "marine_spoke": HardwareSimServer._encode_marine_spoke_locked,
 }
 
 

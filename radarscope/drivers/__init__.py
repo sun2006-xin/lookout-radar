@@ -8,6 +8,7 @@ from .asterix import AsterixDriver
 from .ld2410 import LD2410Driver
 from .ld2450 import LD2450Driver
 from .ldlidar import LDLidarDriver
+from .marine_spoke import MarineSpokeDriver
 from .multi import MultiRadarDriver, MultiSectorDemoDriver
 from .odid import OpenDroneIdDriver
 from .replay import ReplayDriver
@@ -23,7 +24,7 @@ from . import custom_generic as _custom_generic  # noqa: F401  自动注册通�
 
 __all__ = [
     "AdsbDriver", "AsterixDriver", "OpenDroneIdDriver", "TIMmWaveDriver",
-    "LD2410Driver", "LD2450Driver", "LDLidarDriver",
+    "LD2410Driver", "LD2450Driver", "LDLidarDriver", "MarineSpokeDriver",
     "MultiRadarDriver", "MultiSectorDemoDriver",
     "ReplayDriver", "AesaSimDriver", "SimulatorDriver",
     "TwinAWR1843Driver", "TwinLD2450Driver", "TwinFurunoMarineDriver",

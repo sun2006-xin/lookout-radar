@@ -4846,6 +4846,196 @@ def test_stage3_auto_acquire_and_async_fusion() -> None:
     ok("Stage 3 S3-1：auto_acquire 防区闭环与多站异步时间外推")
 
 
+def test_stage3_marine_spoke_and_sil() -> None:
+    """Stage 3 S3-2：Navico BR24/4G Spoke 协议编解码、脏字节重同步、下行控制、夹具与 SIL 闭环。"""
+    import ast
+    import json
+    import socket
+    import struct
+    from radarscope.core.driver import available_drivers
+    from radarscope.core.model import validate_frame_meta
+    from radarscope.core.wire_encoders import (
+        NAVICO_FRAME_PREFIX,
+        encode_navico_control,
+        encode_navico_spoke_packet,
+        parse_host_command,
+    )
+    from radarscope.drivers.marine_spoke import MarineSpokeDriver, parse_navico_spoke_packets
+    from tools.capture_check import verify_capture
+    from tools.eval_sil import run_sil_benchmark
+    from tools.hardware_sim import HardwareSimServer
+
+    root = Path(__file__).resolve().parents[1]
+    we_src = (root / "radarscope" / "core" / "wire_encoders.py").read_text(encoding="utf-8")
+    qt_imports = [
+        node for node in ast.walk(ast.parse(we_src))
+        if (isinstance(node, ast.Import) and any(a.name.startswith("PyQt5") for a in node.names))
+        or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("PyQt5"))
+    ]
+    assert not qt_imports, f"core/wire_encoders.py 严禁导入 PyQt5: {qt_imports}"
+
+    # 1. Navico Spoke 线编码（8B FrameHeader + 24B SpokeHeader + 4-bit nibble）与分包
+    assert NAVICO_FRAME_PREFIX == b"\x01\x00\x00\x00\x00\x00\x00"
+    echo_even_odd = np.zeros(512, dtype=np.float32)
+    echo_even_odd[100] = 1.0          # 偶距门 -> 低 4 位 = 15 (0x0F)
+    echo_even_odd[101] = 7.0 / 15.0   # 奇距门 -> 高 4 位 = 7  (0x70)
+    pkt1 = encode_navico_spoke_packet(
+        [(90.0, echo_even_odd), (92.0, echo_even_odd * 0.5)],
+        range_m=120.0,
+        heading_deg=45.0,
+        scan_start=10,
+        status=0x02,
+    )
+    assert pkt1[:7] == NAVICO_FRAME_PREFIX and pkt1[7] == 2
+    hdr_len, status, scan_no, mark, ang_4096, hdg_4096, rng_dm, vlen, ts_lo, pad = struct.unpack_from(
+        "<BBH4sHHIHHI", pkt1, 8
+    )
+    assert hdr_len == 24 and status == 0x02 and scan_no == 10
+    assert mark == b"\x00\x44\x0d\x0e"
+    assert ang_4096 == 1024 and hdg_4096 == 512 and rng_dm == 1200 and vlen == 256
+    assert pkt1[8 + 24 + 50] == 0x7F, f"nibble 字节打包错误: 0x{pkt1[8 + 24 + 50]:02x}"
+    assert len(pkt1) == 8 + 2 * (24 + 256)
+
+    # 超过 32 根 spoke 应拆为多帧（每帧 <= 32）
+    many = [(float(i * 2), np.zeros(64, dtype=np.float32)) for i in range(40)]
+    pkt_many = encode_navico_spoke_packet(many, range_m=80.0)
+    assert pkt_many[:7] == NAVICO_FRAME_PREFIX and pkt_many[7] == 32
+    off2 = 8 + 32 * (24 + 32)
+    assert pkt_many[off2: off2 + 7] == NAVICO_FRAME_PREFIX and pkt_many[off2 + 7] == 8
+
+    # 2. Navico 控制命令编码与 parse_host_command 识别
+    c_tx = encode_navico_control(tx=True)
+    c_stby = encode_navico_control(tx=False)
+    c_rng = encode_navico_control(range_m=150.0)
+    c_gain = encode_navico_control(gain=0.8)
+    assert c_tx == b"\x00\xc1\x01" and c_stby == b"\x00\xc1\x00"
+    assert c_rng == b"\x01\xc1" + struct.pack("<I", 1500)
+    assert c_gain == b"\x04\xc1\x00\x00\x00\x00" + struct.pack("<I", 204)
+    p_all = parse_host_command(encode_navico_control(gain=0.8, range_m=150.0, tx=False))
+    assert abs(p_all["params"]["gain"] - 204 / 255.0) < 1e-4
+    assert abs(p_all["params"]["range_max"] - 150.0) < 1e-4
+    assert p_all["params"]["paused"] == 1.0
+
+    # 3. 脏字节滑窗重同步 & MarineSpokeDriver 注册/能力/控制防污染
+    assert "marine_spoke" in available_drivers()
+    drv_cls = available_drivers()["marine_spoke"]
+    assert drv_cls.id == "marine_spoke" and drv_cls.source == "device" and drv_cls.form == "omni"
+    assert drv_cls.supports_control is True and drv_cls.simulated is False
+
+    bad_mark_pkt = bytearray(pkt1)
+    bad_mark_pkt[8 + 4: 8 + 8] = b"\xde\xad\xbe\xef"
+    stream = bytearray(b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22" + bytes(bad_mark_pkt) + pkt1)
+    spokes, bad_cnt = parse_navico_spoke_packets(stream)
+    assert bad_cnt >= 2, f"应记录脏字节与坏 mark 错帧: bad={bad_cnt}"
+    assert len(spokes) == 2 and len(stream) == 0
+    assert abs(float(spokes[0].echoes[100]) - 1.0) < 1e-5
+    assert abs(float(spokes[0].echoes[101]) - 7.0 / 15.0) < 1e-5
+
+    drv = MarineSpokeDriver()
+    caps = drv.resolve_capabilities()
+    assert caps.has_scan and caps.has_azimuth and not caps.has_targets
+    assert caps.az_fov == 360.0 and caps.range_min == 2.0 and caps.scan_mode == "rotating"
+    assert "udp" in caps.transports and "tcp" in caps.transports and "file" in caps.transports
+
+    class _FailingWriteTransport:
+        def write(self, _data: bytes) -> None:
+            raise OSError("write failed")
+        def close(self) -> None:
+            pass
+
+    assert drv.set_control(gain=0.5) is False
+    drv._tr = _FailingWriteTransport()
+    assert drv.set_control(gain=0.5, range_max=200.0, tx=False) is False
+    assert drv.control_state()["gain"] == 1.0 and drv.control_state()["range_max"] == 120.0
+    assert drv.control_state()["tx"] is True
+    assert drv.set_control(gain=float("nan")) is False
+    assert drv.set_control(range_max=-5.0) is False
+    drv._tr = None
+
+    # 4. HardwareSimServer("marine_spoke") TCP + UDP 双向发包与 Navico 控制指令闭环
+    udp_srv = HardwareSimServer(protocol="marine_spoke", transport="udp", port=0, rate_hz=30.0)
+    udp_srv.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as usock:
+            usock.settimeout(0.5)
+            usock.sendto(encode_navico_control(gain=0.75, range_m=150.0, tx=True), ("127.0.0.1", udp_srv.bound_port))
+            rx_buf = bytearray()
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl:
+                try:
+                    data, _ = usock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                rx_buf.extend(data)
+                got_spokes, _ = parse_navico_spoke_packets(rx_buf)
+                if got_spokes:
+                    break
+            assert got_spokes, "UDP marine_spoke 仿真器未发出有效 Spoke"
+            assert abs(got_spokes[0].range_m - 150.0) < 0.2
+            st_u = udp_srv.state()
+            assert st_u["rx_cmds"] >= 1 and abs(st_u["range_max"] - 150.0) < 0.2
+            assert abs(st_u["gain"] - round(0.75 * 255) / 255.0) < 0.02
+    finally:
+        udp_srv.stop()
+
+    tcp_srv = HardwareSimServer(protocol="marine_spoke", transport="tcp", port=0, rate_hz=30.0)
+    tcp_srv.start()
+    try:
+        drv_ctl = MarineSpokeDriver()
+        drv_ctl.open(endpoint=f"tcp://127.0.0.1:{tcp_srv.bound_port}")
+        try:
+            assert drv_ctl.set_control(gain=0.6, range_max=140.0, tx=True) is True
+            assert abs(drv_ctl.control_state()["gain"] - 0.6) < 1e-6
+            assert abs(drv_ctl.control_state()["range_max"] - 140.0) < 1e-6
+            fr = None
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl and fr is None:
+                fr = drv_ctl.read()
+            assert fr is not None and fr.has_scan and fr.scan.shape == (180, 128)
+            assert not validate_frame_meta(fr)
+            assert abs(tcp_srv.state()["range_max"] - 140.0) < 0.2
+            assert drv_ctl.set_control(tx=False) is True
+            time.sleep(0.08)
+            assert tcp_srv.state()["paused"] is True
+            assert drv_ctl.set_control(tx=True) is True
+            time.sleep(0.08)
+            assert tcp_srv.state()["paused"] is False
+        finally:
+            drv_ctl.close()
+    finally:
+        tcp_srv.stop()
+
+    # 5. 抓包夹具与 manifest.json 校验
+    fix_path = root / "tests" / "fixtures" / "navico_spoke_sample.bin"
+    assert fix_path.exists() and fix_path.stat().st_size < 20 * 1024
+    manifest = json.loads((root / "tests" / "fixtures" / "manifest.json").read_text(encoding="utf-8"))
+    entry = next((m for m in manifest if m.get("file") == "navico_spoke_sample.bin"), None)
+    assert entry is not None and entry.get("min_frames", 0) >= 4
+    assert entry.get("require_scan") is True and entry.get("min_bad", 0) >= 1
+    st_fix = verify_capture(
+        fix_path,
+        driver=entry["driver"],
+        chunk=int(entry.get("chunk", 256)),
+        min_frames=int(entry["min_frames"]),
+        min_peak=float(entry.get("min_peak", 0.0)),
+        min_targets=int(entry.get("min_targets", 0)),
+        min_bad=entry.get("min_bad"),
+        require_scan=True,
+        enforce_size_limit=True,
+    )
+    assert st_fix.frames >= 4 and st_fix.bad >= 1 and st_fix.has_scan
+
+    # 6. eval_sil 闭环精度门禁（>= 1.5 圈全圈 CFAR + Tracker 收敛出 3 条船只航迹）
+    res_sil = run_sil_benchmark(protocol="marine_spoke", duration_s=2.2, rate_hz=30.0)
+    assert res_sil["protocol"] == "marine_spoke"
+    assert res_sil["frames"] >= 45, f"marine_spoke 帧数不足: {res_sil}"
+    assert res_sil["bad_frames"] == 0, f"marine_spoke 不应有错帧: {res_sil}"
+    assert res_sil["steady_ospa"] < 2.5, f"marine_spoke steady_ospa 超标: {res_sil}"
+    assert res_sil["tracks_final"] == 3, f"marine_spoke 终态航迹数应收敛至 3: {res_sil}"
+
+    ok("Stage 3 S3-2：Navico BR24/4G Spoke 协议、抓包夹具与 SIL 闭环")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -4878,7 +5068,8 @@ def main() -> int:
                test_ppi_persistence_trails_and_stc,
                test_sil_external_hardware_closed_loop,
                test_final_hardening_m1_to_m6,
-               test_stage3_auto_acquire_and_async_fusion):
+               test_stage3_auto_acquire_and_async_fusion,
+               test_stage3_marine_spoke_and_sil):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

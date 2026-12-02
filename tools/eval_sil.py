@@ -38,6 +38,7 @@ _PROTOCOL_TO_DRIVER: dict[str, str] = {
     "ld19": "ldlidar",
     "mcu_servo": "mcu_servo",
     "mcu_car": "mcu_car",
+    "marine_spoke": "marine_spoke",
 }
 _OSPA_CUTOFF_M = 10.0
 LOG = logging.getLogger("radarscope.eval_sil")
@@ -85,8 +86,9 @@ def run_sil_benchmark(
         )
     mapped_driver = _PROTOCOL_TO_DRIVER[protocol]
     is_servo = protocol in ("mcu_servo", "mcu_car")
-    eff_duration = (2.0 if is_servo else 1.2) if duration_s is None else float(duration_s)
-    eff_rate = (40.0 if is_servo else 20.0) if rate_hz is None else float(rate_hz)
+    is_rotating = protocol == "marine_spoke"
+    eff_duration = (2.2 if is_rotating else (2.0 if is_servo else 1.2)) if duration_s is None else float(duration_s)
+    eff_rate = (30.0 if is_rotating else (40.0 if is_servo else 20.0)) if rate_hz is None else float(rate_hz)
 
     # hardware_sim.py 在反向扫掠 (_servo_dir < 0) 时输出 reported_az = true_az - backlash_deg；
     # SweepCalib 对方位角叠加 reverse_offset_deg，故正值 +backlash_deg 可精确抵消回差双影。
@@ -150,7 +152,7 @@ def run_sil_benchmark(
             LOG.warning("SIL hardware sim stop failed: %s", exc)
 
     if ospas:
-        steady_start = int(len(ospas) * 0.75) if is_servo and len(ospas) >= 8 else min(2, len(ospas) // 2)
+        steady_start = int(len(ospas) * 0.75) if (is_servo or is_rotating) and len(ospas) >= 8 else min(2, len(ospas) // 2)
         s_ospas = ospas[steady_start:]
         s_gospas = gospas[steady_start:]
         s_locs = locs[steady_start:]
@@ -188,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         ("mcu_servo (backlash=6°, calib)", "mcu_servo", 6.0, 0.0, True),
         ("mcu_servo (backlash=6°, no-calib)", "mcu_servo", 6.0, 0.0, False),
         ("mcu_car (backlash=3°, speed=1m/s)", "mcu_car", 3.0, 1.0, True),
+        ("marine_spoke (360° Navico)", "marine_spoke", 0.0, 0.0, True),
     ]
 
     print(

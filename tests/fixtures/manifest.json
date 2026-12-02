@@ -49,5 +49,15 @@
     "min_bad": 1,
     "require_scan": true,
     "require_3d": true
+  },
+  {
+    "file": "navico_spoke_sample.bin",
+    "driver": "marine_spoke",
+    "chunk": 256,
+    "min_frames": 4,
+    "min_peak": 0.5,
+    "min_targets": 2,
+    "min_bad": 1,
+    "require_scan": true
   }
 ]

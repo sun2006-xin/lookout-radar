@@ -11,6 +11,8 @@ from __future__ import annotations
 import math
 import struct
 
+import numpy as np
+
 from .custom_proto import _crc16_modbus
 
 TI_MAGIC = b"\x02\x01\x04\x03\x06\x05\x08\x07"
@@ -20,6 +22,11 @@ TI_PLATFORM_6843 = 0x6843
 _LD2450_HEADER = b"\xaa\xff\x03\x00"
 _LD2450_TAIL = b"\x55\xcc"
 _MCU_HEADER = b"\xaa\x55"
+
+NAVICO_FRAME_PREFIX = b"\x01\x00\x00\x00\x00\x00\x00"
+NAVICO_SPOKE_MARK = b"\x00\x44\x0d\x0e"
+NAVICO_SPOKE_HDR_FMT = "<BBH4sHHIHHI"
+_NAVICO_MAX_SPOKES_PER_PKT = 32
 
 
 def _build_ld19_crc8_table(poly: int = 0x4D) -> tuple[int, ...]:
@@ -250,6 +257,86 @@ def encode_car_pose_frame(
     return _wrap_mcu_frame(0x02, payload)
 
 
+def _deg_to_4096(deg: float) -> int:
+    return int(round(((float(deg) % 360.0) / 360.0) * 4096.0)) % 4096
+
+
+def _pack_navico_nibbles(echoes: np.ndarray | list[float]) -> bytes:
+    """将归一化 [0, 1] 回波强度打包为 4-bit nibble 字节（偶距门在低 4 位，奇距门在高 4 位）。"""
+    arr = np.asarray(echoes, dtype=np.float32).ravel()
+    if arr.size == 0:
+        return b""
+    if arr.size % 2 == 1:
+        arr = np.concatenate((arr, np.zeros(1, dtype=np.float32)))
+    q = np.rint(np.clip(arr, 0.0, 1.0) * 15.0).astype(np.uint8)
+    packed = (q[0::2] & 0x0F) | ((q[1::2] & 0x0F) << 4)
+    return packed.astype(np.uint8, copy=False).tobytes()
+
+
+def encode_navico_spoke_packet(
+    spokes: list[tuple[float, np.ndarray | list[float]]],
+    range_m: float = 120.0,
+    heading_deg: float = 0.0,
+    scan_start: int = 0,
+    status: int = 0x02,
+) -> bytes:
+    """编码 Navico BR24/4G 极坐标 Spoke 报文（8B 帧头 + 24B SpokeHeader + 4-bit nibble 回波）。
+
+    每帧最多打包 32 根 Spoke；超出 32 根自动拆分为多帧拼接返回。
+    """
+    if not spokes:
+        return b""
+    range_dm = max(1, int(round(max(0.1, float(range_m)) * 10.0))) & 0xFFFFFFFF
+    hdg_4096 = _deg_to_4096(heading_deg)
+    st_byte = int(status) & 0xFF
+    out: list[bytes] = []
+    global_idx = 0
+
+    for off in range(0, len(spokes), _NAVICO_MAX_SPOKES_PER_PKT):
+        batch = spokes[off: off + _NAVICO_MAX_SPOKES_PER_PKT]
+        parts = [NAVICO_FRAME_PREFIX, bytes((len(batch),))]
+        for az_deg, echoes in batch:
+            video = _pack_navico_nibbles(echoes)
+            scan_no = (int(scan_start) + global_idx) & 0xFFFF
+            ts_lo = (global_idx * 10) & 0xFFFF
+            hdr = struct.pack(
+                NAVICO_SPOKE_HDR_FMT,
+                24,
+                st_byte,
+                scan_no,
+                NAVICO_SPOKE_MARK,
+                _deg_to_4096(az_deg),
+                hdg_4096,
+                range_dm,
+                len(video) & 0xFFFF,
+                ts_lo,
+                0,
+            )
+            parts.append(hdr)
+            parts.append(video)
+            global_idx += 1
+        out.append(b"".join(parts))
+    return b"".join(out)
+
+
+def encode_navico_control(
+    gain: float | None = None,
+    range_m: float | None = None,
+    tx: bool | None = None,
+) -> bytes:
+    """构造标准 Navico BR24/4G 下行控制报文（0x00/0x01/0x04 + 0xC1）。"""
+    parts: list[bytes] = []
+    if tx is not None:
+        parts.append(b"\x00\xc1" + bytes((1 if tx else 0,)))
+    if range_m is not None:
+        range_dm = max(1, int(round(float(range_m) * 10.0))) & 0xFFFFFFFF
+        parts.append(b"\x01\xc1" + struct.pack("<I", range_dm))
+    if gain is not None:
+        gain_255 = _clamp_int(int(round(max(0.0, min(1.0, float(gain))) * 255.0)), 0, 255)
+        parts.append(b"\x04\xc1\x00\x00\x00\x00" + struct.pack("<I", gain_255))
+    return b"".join(parts)
+
+
 def _parse_text_command(text: str, raw: bytes) -> dict:
     tokens = text.strip().split()
     if not tokens:
@@ -281,8 +368,55 @@ def _parse_text_command(text: str, raw: bytes) -> dict:
     return {"cmd": cmd, "args": args, "params": params, "raw": raw}
 
 
+def _parse_navico_command(raw: bytes) -> dict:
+    off = 0
+    cmds: list[str] = []
+    params: dict[str, float] = {}
+    while off < len(raw):
+        if off + 2 > len(raw) or raw[off + 1] != 0xC1:
+            return {"cmd": "", "error": "invalid_navico", "raw": raw}
+        op = raw[off]
+        if op == 0x00:
+            if off + 3 > len(raw):
+                return {"cmd": "", "error": "truncated", "raw": raw}
+            tx_on = bool(raw[off + 2] != 0)
+            params["tx"] = 1.0 if tx_on else 0.0
+            params["paused"] = 0.0 if tx_on else 1.0
+            cmds.append("NAVICO_TX")
+            off += 3
+        elif op == 0x01:
+            if off + 6 > len(raw):
+                return {"cmd": "", "error": "truncated", "raw": raw}
+            range_dm = struct.unpack_from("<I", raw, off + 2)[0]
+            range_m = float(range_dm) * 0.1
+            params["range_max"] = range_m
+            params["range"] = range_m
+            cmds.append("NAVICO_RANGE")
+            off += 6
+        elif op == 0x04:
+            if off + 10 > len(raw):
+                return {"cmd": "", "error": "truncated", "raw": raw}
+            gain_255 = struct.unpack_from("<I", raw, off + 6)[0]
+            params["gain"] = min(255, int(gain_255)) / 255.0
+            params["gain_255"] = float(gain_255)
+            cmds.append("NAVICO_GAIN")
+            off += 10
+        else:
+            return {"cmd": "", "error": "invalid_navico_op", "raw": raw}
+    return {
+        "cmd": cmds[0] if len(cmds) == 1 else "NAVICO_CTRL",
+        "args": cmds,
+        "params": params,
+        "raw": raw,
+        "protocol": "marine_spoke",
+    }
+
+
 def parse_host_command(raw: bytes) -> dict:
-    """解析上位机文本控制命令或 `AA 55` MCU 二进制控制命令（msg_type=0x03）。"""
+    """解析上位机文本控制命令、Navico 二进制命令（0x00/0x01/0x04 0xC1）或 `AA 55` MCU 控制命令。"""
+    if len(raw) >= 2 and raw[1] == 0xC1 and raw[0] in (0x00, 0x01, 0x04):
+        return _parse_navico_command(raw)
+
     if raw.startswith(_MCU_HEADER):
         if len(raw) < 7:
             return {"cmd": "", "error": "crc", "raw": raw}
