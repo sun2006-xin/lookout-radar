@@ -39,6 +39,8 @@ _PROTOCOL_TO_DRIVER: dict[str, str] = {
     "mcu_servo": "mcu_servo",
     "mcu_car": "mcu_car",
     "marine_spoke": "marine_spoke",
+    "asterix_cat048": "asterix",
+    "adsb_beast": "adsb",
 }
 _OSPA_CUTOFF_M = 10.0
 LOG = logging.getLogger("radarscope.eval_sil")
@@ -87,7 +89,10 @@ def run_sil_benchmark(
     mapped_driver = _PROTOCOL_TO_DRIVER[protocol]
     is_servo = protocol in ("mcu_servo", "mcu_car")
     is_rotating = protocol == "marine_spoke"
-    eff_duration = (2.2 if is_rotating else (2.0 if is_servo else 1.2)) if duration_s is None else float(duration_s)
+    is_airborne = protocol in ("asterix_cat048", "adsb_beast")
+    eff_duration = (
+        2.2 if is_rotating else (2.0 if is_servo else (1.5 if is_airborne else 1.2))
+    ) if duration_s is None else float(duration_s)
     eff_rate = (30.0 if is_rotating else (40.0 if is_servo else 20.0)) if rate_hz is None else float(rate_hz)
 
     # hardware_sim.py 在反向扫掠 (_servo_dir < 0) 时输出 reported_az = true_az - backlash_deg；
@@ -121,6 +126,8 @@ def run_sil_benchmark(
             sweep_calib=calib,
             world_frame=(float(car_speed) > 0.0),
         )
+        if is_airborne:
+            rt.tracker.configure(gate_m=30.0, sigma_az_rad=0.002)
         rt.clutter_map.enabled = True
         rt.open()
         deadline = time.monotonic() + max(0.1, eff_duration)
@@ -191,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         ("mcu_servo (backlash=6°, no-calib)", "mcu_servo", 6.0, 0.0, False),
         ("mcu_car (backlash=3°, speed=1m/s)", "mcu_car", 3.0, 1.0, True),
         ("marine_spoke (360° Navico)", "marine_spoke", 0.0, 0.0, True),
+        ("asterix_cat048 (空管全量 FRN)", "asterix_cat048", 0.0, 0.0, True),
+        ("adsb_beast (Mode-S 30005)", "adsb_beast", 0.0, 0.0, True),
     ]
 
     print(

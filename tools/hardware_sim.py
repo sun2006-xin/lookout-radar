@@ -30,7 +30,10 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from radarscope.core.geodesy import enu_to_geodetic
 from radarscope.core.wire_encoders import (
+    encode_adsb_beast_frame,
+    encode_asterix_cat048_block,
     encode_car_pose_frame,
     encode_ld19_packet,
     encode_ld2450_frame,
@@ -241,6 +244,14 @@ class HardwareSimServer:
                 _SimTarget("Ship-1", 1, 22.0, 38.0, 0.0, 1.8, -0.9, 0.92),
                 _SimTarget("Ship-2", 2, -40.0, 46.0, 0.0, 1.4, 1.5, 0.90),
                 _SimTarget("Ship-3", 3, 32.0, -52.0, 0.0, -1.6, 1.2, 0.88),
+            ]
+            self._wall_clutter = ()
+        elif self.protocol in ("asterix_cat048", "adsb_beast"):
+            self._range_max = 100_000.0
+            self._targets = [
+                _SimTarget("CCA101", 101, 6000.0, 8000.0, 1800.0, 35.0, -15.0, 0.92),
+                _SimTarget("CES202", 202, -9000.0, 11000.0, 2700.0, 25.0, 30.0, 0.90),
+                _SimTarget("CSN303", 303, 7500.0, -10500.0, 3600.0, -32.0, 24.0, 0.88),
             ]
             self._wall_clutter = ()
         else:
@@ -648,7 +659,7 @@ class HardwareSimServer:
 
         # 2. 运动目标推进与边界反射
         bound = max(4.0, self._range_max * 0.85)
-        is_omni = self.protocol == "marine_spoke"
+        is_omni = self.protocol in ("marine_spoke", "asterix_cat048", "adsb_beast")
         for tgt in self._targets:
             tgt.x += tgt.vx * dt
             tgt.y += tgt.vy * dt
@@ -902,6 +913,60 @@ class HardwareSimServer:
             scan_start=scan_start,
         )
 
+    def _encode_asterix_cat048_locked(self) -> bytes:
+        name_by_tid = {t.tid: t.name for t in self._targets}
+        records: list[dict] = []
+        for tid, bx, by, bz, bvx, bvy, _rcs, is_clutter in self._body_scatterers_locked():
+            if is_clutter:
+                continue
+            r_m = math.hypot(bx, by)
+            if r_m < 1.0 or r_m > self._range_max:
+                continue
+            records.append(
+                {
+                    "tod_s": self._sim_ts,
+                    "x": bx,
+                    "y": by,
+                    "z": bz,
+                    "vx": bvx,
+                    "vy": bvy,
+                    "tid": tid,
+                    "icao": f"{0x780A00 + tid:06X}",
+                    "callsign": name_by_tid.get(tid, f"FLT{tid:03d}"),
+                    "mode3a": f"{(0o1200 + (tid % 100)):04o}",
+                }
+            )
+        return encode_asterix_cat048_block(records, sac=1, sic=2) if records else b""
+
+    def _encode_adsb_beast_locked(self) -> bytes:
+        name_by_tid = {t.tid: t.name for t in self._targets}
+        odd_flag = self._frame_no & 1
+        chunks: list[bytes] = []
+        for tid, bx, by, bz, bvx, bvy, _rcs, is_clutter in self._body_scatterers_locked():
+            if is_clutter:
+                continue
+            r_m = math.hypot(bx, by)
+            if r_m < 1.0 or r_m > self._range_max:
+                continue
+            lat, lon, alt_m = enu_to_geodetic(bx, by, bz, 39.9, 116.4, 0.0)
+            alt_ft = alt_m / 0.3048
+            speed_kn = math.hypot(bvx, bvy) / (1852.0 / 3600.0)
+            track_deg = math.degrees(math.atan2(bvx, bvy)) % 360.0
+            chunks.append(
+                encode_adsb_beast_frame(
+                    icao_hex=f"{0x780A00 + tid:06X}",
+                    lat=lat,
+                    lon=lon,
+                    alt_ft=alt_ft,
+                    speed_kn=speed_kn,
+                    track_deg=track_deg,
+                    callsign=name_by_tid.get(tid, f"FLT{tid:03d}"),
+                    vr_fpm=0.0,
+                    even_odd=odd_flag,
+                )
+            )
+        return b"".join(chunks)
+
     def _split_chunks(self, payload: bytes) -> list[bytes]:
         if not self.chunk_jitter or len(payload) <= 4:
             return [payload]
@@ -976,6 +1041,8 @@ _PROTOCOL_ENCODERS: dict[str, Callable[[HardwareSimServer], bytes]] = {
     "mcu_servo": HardwareSimServer._encode_mcu_servo_locked,
     "mcu_car": HardwareSimServer._encode_mcu_car_locked,
     "marine_spoke": HardwareSimServer._encode_marine_spoke_locked,
+    "asterix_cat048": HardwareSimServer._encode_asterix_cat048_locked,
+    "adsb_beast": HardwareSimServer._encode_adsb_beast_locked,
 }
 
 

@@ -28,6 +28,16 @@ NAVICO_SPOKE_MARK = b"\x00\x44\x0d\x0e"
 NAVICO_SPOKE_HDR_FMT = "<BBH4sHHIHHI"
 _NAVICO_MAX_SPOKES_PER_PKT = 32
 
+_MODES_CRC24_POLY = 0x1FFF409
+_NM_TO_M = 1852.0
+_FL_TO_M = 30.48
+_KN_TO_MS = 1852.0 / 3600.0
+ICAO_6BIT_CHARSET = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ##### ###############0123456789######"
+_ICAO_6BIT_ENC: dict[str, int] = {
+    ch: idx for idx, ch in enumerate(ICAO_6BIT_CHARSET) if ch != "#"
+}
+_ICAO_6BIT_ENC[" "] = 32
+
 
 def _build_ld19_crc8_table(poly: int = 0x4D) -> tuple[int, ...]:
     table: list[int] = []
@@ -441,3 +451,281 @@ def parse_host_command(raw: bytes) -> dict:
         return {"cmd": cmd_name, "args": cmd_args, "params": {}, "raw": raw, "msg_type": msg_type}
 
     return _parse_text_command(raw.decode("utf-8", errors="ignore"), raw)
+
+
+def encode_icao_6bit(text: str) -> bytes:
+    """将 1~8 位呼号编码为 ICAO Annex 10 / ASTERIX I048/240 6-bit IA5 紧凑 6 字节。"""
+    norm = str(text or "").upper().ljust(8, " ")[:8]
+    val = 0
+    for ch in norm:
+        code = _ICAO_6BIT_ENC.get(ch, 32)
+        val = (val << 6) | (code & 0x3F)
+    return val.to_bytes(6, "big")
+
+
+def decode_icao_6bit(data: bytes) -> str:
+    """解码 6 字节（8x6-bit）ICAO Annex 10 IA5 呼号文本，去除首尾空白与非法字符。"""
+    if len(data) < 6:
+        return ""
+    val = int.from_bytes(data[:6], "big")
+    chars = [ICAO_6BIT_CHARSET[(val >> (42 - 6 * idx)) & 0x3F] for idx in range(8)]
+    return "".join(" " if ch == "#" else ch for ch in chars).strip()
+
+
+def modes_crc24(frame_no_parity: bytes) -> int:
+    """按 ICAO Annex 10 多项式 0x1FFF409 计算 Mode-S 24-bit CRC；14B 完整 DF17 帧校验余数为 0。"""
+    crc = 0
+    poly = _MODES_CRC24_POLY
+    for b in frame_no_parity:
+        crc ^= (b << 16)
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000:
+                crc ^= poly
+    return crc & 0xFFFFFF
+
+
+def cpr_nl(lat_deg: float) -> int:
+    """计算给定纬度对应的 CPR 经度分区数 NL(lat)（1..59）。"""
+    alat = abs(float(lat_deg))
+    if alat >= 87.0:
+        return 1
+    if alat == 0.0:
+        return 59
+    a = 1.0 - math.cos(math.pi / 30.0)
+    b = math.cos(math.radians(alat)) ** 2
+    if b <= 1e-12:
+        return 1
+    ratio = a / b
+    if ratio >= 1.0:
+        return 1
+    return _clamp_int(int(math.floor(2.0 * math.pi / math.acos(1.0 - ratio))), 1, 59)
+
+
+def cpr_encode(lat_deg: float, lon_deg: float, even_odd: int = 0) -> tuple[int, int]:
+    """将 WGS84 经纬度编码为 17-bit CPR (lat_cpr, lon_cpr)，even_odd=0 偶帧 / 1 奇帧。"""
+    odd = int(even_odd) & 1
+    dlat = 360.0 / (60.0 - odd)
+    yz = int(math.floor(131072.0 * ((float(lat_deg) % dlat) / dlat) + 0.5)) & 0x1FFFF
+    rlat = dlat * (math.floor(float(lat_deg) / dlat) + yz / 131072.0)
+    ni = max(1, cpr_nl(rlat) - odd)
+    dlon = 360.0 / ni
+    xz = int(math.floor(131072.0 * ((float(lon_deg) % dlon) / dlon) + 0.5)) & 0x1FFFF
+    return yz, xz
+
+
+def cpr_decode_local(
+    lat_cpr: int, lon_cpr: int, even_odd: int, ref_lat: float, ref_lon: float
+) -> tuple[float, float]:
+    """基于单一地面参考点 (ref_lat, ref_lon) 还原单帧 CPR 经纬度（适用于 180 NM 范围内）。"""
+    odd = int(even_odd) & 1
+    dlat = 360.0 / (60.0 - odd)
+    lat_n = float(lat_cpr) / 131072.0
+    j = math.floor(float(ref_lat) / dlat) + math.floor(((float(ref_lat) % dlat) / dlat) - lat_n + 0.5)
+    rlat = dlat * (j + lat_n)
+    ni = max(1, cpr_nl(rlat) - odd)
+    dlon = 360.0 / ni
+    lon_n = float(lon_cpr) / 131072.0
+    m = math.floor(float(ref_lon) / dlon) + math.floor(((float(ref_lon) % dlon) / dlon) - lon_n + 0.5)
+    rlon = dlon * (m + lon_n)
+    if rlon > 180.0:
+        rlon -= 360.0
+    elif rlon < -180.0:
+        rlon += 360.0
+    return float(rlat), float(rlon)
+
+
+def cpr_decode_global(
+    even_lat_cpr: int,
+    even_lon_cpr: int,
+    odd_lat_cpr: int,
+    odd_lon_cpr: int,
+    most_recent_odd: bool = True,
+) -> tuple[float, float] | None:
+    """结合偶/奇两帧 CPR 全局无参考解算 WGS84 经纬度；跨 NL 区界时返回 None。"""
+    le = float(even_lat_cpr) / 131072.0
+    loe = float(even_lon_cpr) / 131072.0
+    lo = float(odd_lat_cpr) / 131072.0
+    loo = float(odd_lon_cpr) / 131072.0
+
+    j = math.floor(59.0 * le - 60.0 * lo + 0.5)
+    rlat_e = (360.0 / 60.0) * ((j % 60) + le)
+    rlat_o = (360.0 / 59.0) * ((j % 59) + lo)
+    if rlat_e >= 270.0:
+        rlat_e -= 360.0
+    if rlat_o >= 270.0:
+        rlat_o -= 360.0
+
+    nl_e = cpr_nl(rlat_e)
+    nl_o = cpr_nl(rlat_o)
+    if nl_e != nl_o:
+        return None
+
+    if most_recent_odd:
+        rlat = rlat_o
+        ni = max(1, nl_o - 1)
+        m = math.floor(loe * (nl_o - 1) - loo * nl_o + 0.5)
+        rlon = (360.0 / ni) * ((m % ni) + loo)
+    else:
+        rlat = rlat_e
+        ni = max(1, nl_e)
+        m = math.floor(loe * (nl_e - 1) - loo * nl_e + 0.5)
+        rlon = (360.0 / ni) * ((m % ni) + loe)
+
+    if rlon > 180.0:
+        rlon -= 360.0
+    elif rlon < -180.0:
+        rlon += 360.0
+    return float(rlat), float(rlon)
+
+
+def _wrap_beast_df17(icao_val: int, me_bytes: bytes, mlat_ticks: int = 0, signal: int = 0x96) -> bytes:
+    head = bytes((0x8D,)) + (icao_val & 0xFFFFFF).to_bytes(3, "big") + me_bytes
+    df17 = head + modes_crc24(head).to_bytes(3, "big")
+    mlat = (int(mlat_ticks) & 0xFFFFFFFFFFFF).to_bytes(6, "big")
+    body = mlat + bytes((int(signal) & 0xFF,)) + df17
+    return b"\x1a\x33" + body.replace(b"\x1a", b"\x1a\x1a")
+
+
+def encode_adsb_beast_frame(
+    icao_hex: str,
+    lat: float,
+    lon: float,
+    alt_ft: float,
+    speed_kn: float,
+    track_deg: float,
+    callsign: str = "",
+    vr_fpm: float = 0.0,
+    even_odd: int = 0,
+) -> bytes:
+    """编码 Mode-S Beast 0x1A 转义二进制流（TC 1-4 呼号 + TC 11 CPR/Q-bit 位置 + TC 19 速度）。"""
+    icao_val = int(str(icao_hex).strip(), 16) & 0xFFFFFF
+    frames: list[bytes] = []
+
+    cs = str(callsign or "").strip()
+    if cs:
+        me_id = bytes((0x20,)) + encode_icao_6bit(cs)
+        frames.append(_wrap_beast_df17(icao_val, me_id))
+
+    alt_q = _clamp_int(int(round((float(alt_ft) + 1000.0) / 25.0)), 0, 2047)
+    alt12 = ((alt_q & 0x7F0) << 1) | 0x10 | (alt_q & 0x00F)
+    odd = int(even_odd) & 1
+    lat_cpr, lon_cpr = cpr_encode(float(lat), float(lon), odd)
+    me_pos = (11 << 51) | (alt12 << 36) | (odd << 34) | (lat_cpr << 17) | lon_cpr
+    frames.append(_wrap_beast_df17(icao_val, me_pos.to_bytes(7, "big")))
+
+    tr_rad = math.radians(float(track_deg))
+    vx_kn = float(speed_kn) * math.sin(tr_rad)
+    vy_kn = float(speed_kn) * math.cos(tr_rad)
+    s_ew = 1 if vx_kn < 0.0 else 0
+    v_ew = _clamp_int(int(round(abs(vx_kn))) + 1, 1, 1023)
+    s_ns = 1 if vy_kn < 0.0 else 0
+    v_ns = _clamp_int(int(round(abs(vy_kn))) + 1, 1, 1023)
+    s_vr = 1 if float(vr_fpm) < 0.0 else 0
+    vr_mag = _clamp_int(int(round(abs(float(vr_fpm)) / 64.0)) + 1, 1, 511)
+    me_vel = (
+        (19 << 51)
+        | (1 << 48)
+        | (s_ew << 42)
+        | (v_ew << 32)
+        | (s_ns << 31)
+        | (v_ns << 21)
+        | (1 << 20)
+        | (s_vr << 19)
+        | (vr_mag << 10)
+    )
+    frames.append(_wrap_beast_df17(icao_val, me_vel.to_bytes(7, "big")))
+    return b"".join(frames)
+
+
+def encode_asterix_cat048_block(
+    records: list[dict],
+    sac: int = 1,
+    sic: int = 2,
+) -> bytes:
+    """构造 EUROCONTROL ASTERIX CAT 048 标准大端 Data Block（支持 FRN 1..13 变长 FSPEC）。"""
+    encoded_recs: list[bytes] = []
+    for rec in records:
+        items: dict[int, bytes] = {}
+        items[1] = bytes((int(rec.get("sac", sac)) & 0xFF, int(rec.get("sic", sic)) & 0xFF))
+
+        tod_ticks = int(round((float(rec.get("tod_s", 0.0)) % 86400.0) * 128.0)) & 0xFFFFFF
+        items[2] = tod_ticks.to_bytes(3, "big")
+        items[3] = bytes((int(rec.get("descriptor", 0x20)) & 0xFE,))
+
+        if "rho_nm" in rec or "theta_deg" in rec:
+            rng_m = float(rec.get("rho_nm", 0.0)) * _NM_TO_M
+            az_deg = float(rec.get("theta_deg", 0.0))
+        elif "rng_m" in rec or "az_deg" in rec:
+            rng_m = float(rec.get("rng_m", 0.0))
+            az_deg = float(rec.get("az_deg", 0.0))
+        else:
+            x = float(rec.get("x", 0.0))
+            y = float(rec.get("y", 0.0))
+            rng_m = math.hypot(x, y)
+            az_deg = math.degrees(math.atan2(x, y)) % 360.0
+        rho_raw = _clamp_int(int(round((max(0.0, rng_m) / _NM_TO_M) * 256.0)), 0, 65535)
+        theta_raw = int(round(((az_deg % 360.0) / 360.0) * 65536.0)) % 65536
+        items[4] = struct.pack(">HH", rho_raw, theta_raw)
+
+        if "mode3a" in rec or "squawk" in rec:
+            raw_sq = rec.get("mode3a", rec.get("squawk"))
+            if isinstance(raw_sq, str):
+                sq_clean = raw_sq.strip().upper().removeprefix("SQ")
+                sq_code = int(sq_clean or "0", 8) & 0x0FFF
+            else:
+                sq_code = int(raw_sq) & 0x0FFF
+            items[5] = struct.pack(">H", sq_code)
+
+        if any(k in rec for k in ("fl", "alt_m", "z", "alt_ft")):
+            if "fl" in rec:
+                fl = float(rec["fl"])
+            elif "alt_ft" in rec:
+                fl = float(rec["alt_ft"]) / 100.0
+            else:
+                fl = float(rec.get("alt_m", rec.get("z", 0.0))) / _FL_TO_M
+            fl_q = _clamp_int(int(round(fl * 4.0)), -8192, 8191)
+            items[6] = struct.pack(">H", fl_q & 0x3FFF)
+
+        if rec.get("icao") is not None:
+            raw_ic = rec["icao"]
+            ic_val = int(str(raw_ic).strip(), 16) if isinstance(raw_ic, str) else int(raw_ic)
+            items[8] = (ic_val & 0xFFFFFF).to_bytes(3, "big")
+
+        cs = str(rec.get("callsign", rec.get("cls", "")) or "").strip()
+        if cs:
+            items[9] = encode_icao_6bit(cs)
+
+        if "tid" in rec or "track_no" in rec:
+            tno = int(rec.get("tid", rec.get("track_no", 0))) & 0x0FFF
+            items[11] = struct.pack(">H", tno)
+
+        if any(k in rec for k in ("gs_ms", "gs_kn", "hdg_deg")) or ("vx" in rec and "vy" in rec):
+            if "vx" in rec and "vy" in rec:
+                vx, vy = float(rec["vx"]), float(rec["vy"])
+                gs_ms = math.hypot(vx, vy)
+                hdg_deg = float(rec.get("hdg_deg", math.degrees(math.atan2(vx, vy)) % 360.0))
+            else:
+                gs_ms = float(rec["gs_ms"]) if "gs_ms" in rec else float(rec.get("gs_kn", 0.0)) * _KN_TO_MS
+                hdg_deg = float(rec.get("hdg_deg", 0.0))
+            gs_raw = _clamp_int(int(round((max(0.0, gs_ms) / _NM_TO_M) * 16384.0)), 0, 65535)
+            hdg_raw = int(round(((hdg_deg % 360.0) / 360.0) * 65536.0)) % 65536
+            items[13] = struct.pack(">HH", gs_raw, hdg_raw)
+
+        max_frn = max(items)
+        n_fspec = max(1, (max_frn - 1) // 7 + 1)
+        fspec = bytearray()
+        for bi in range(n_fspec):
+            b = 0
+            for k in range(7):
+                frn = bi * 7 + k + 1
+                if frn in items:
+                    b |= (1 << (7 - k))
+            if bi < n_fspec - 1:
+                b |= 0x01
+            fspec.append(b)
+
+        encoded_recs.append(bytes(fspec) + b"".join(items[frn] for frn in sorted(items)))
+
+    body = b"".join(encoded_recs)
+    return struct.pack(">BH", 48, 3 + len(body)) + body

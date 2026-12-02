@@ -5103,6 +5103,212 @@ def test_stage3_marine_spoke_and_sil() -> None:
     ok("Stage 3 S3-2：Navico BR24/4G Spoke 协议、抓包夹具与 SIL 闭环")
 
 
+def test_stage3_asterix_full_and_adsb_beast() -> None:
+    """Stage 3 S3-3：ASTERIX CAT 048 高位 FRN 编解码、Mode-S Beast 30005 二进制流、夹具与 SIL 闭环。"""
+    import ast
+    import json
+    import math
+    import socket
+    import struct
+    from radarscope.core.geodesy import enu_to_geodetic, geodetic_to_enu
+    from radarscope.core.transport import TransportError
+    from radarscope.core.wire_encoders import (
+        encode_adsb_beast_frame,
+        encode_asterix_cat048_block,
+        modes_crc24,
+    )
+    from radarscope.drivers.adsb import AdsbDriver
+    from radarscope.drivers.asterix import AsterixDriver, parse_asterix_block, parse_asterix_cat048
+    from tools.capture_check import verify_capture
+    from tools.eval_sil import run_sil_benchmark
+    from tools.hardware_sim import HardwareSimServer
+
+    root = Path(__file__).resolve().parents[1]
+
+    # 0. core/wire_encoders.py 严禁依赖 PyQt5
+    we_src = (root / "radarscope" / "core" / "wire_encoders.py").read_text(encoding="utf-8")
+    qt_imports = [
+        node for node in ast.walk(ast.parse(we_src))
+        if (isinstance(node, ast.Import) and any(a.name.startswith("PyQt5") for a in node.names))
+        or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("PyQt5"))
+    ]
+    assert not qt_imports, f"core/wire_encoders.py 严禁导入 PyQt5: {qt_imports}"
+
+    # 1. ASTERIX CAT 048 高位 FRN 编码与解析（I048/220, I048/240 优先 Mode-3/A, I048/161, I048/200）
+    rec1 = {
+        "tod_s": 3600.5,
+        "x": 6000.0,
+        "y": 8000.0,
+        "z": 1800.0,
+        "mode3a": "1234",
+        "icao": "780A1B",
+        "callsign": "CCA1234",
+        "tid": 321,
+        "vx": 35.0,
+        "vy": -15.0,
+    }
+    rec2 = {
+        "tod_s": 3600.5,
+        "x": -4000.0,
+        "y": 5000.0,
+        "z": 900.0,
+        "mode3a": "4321",
+        "icao": "780C99",
+        "tid": 12,
+        "vx": 0.0,
+        "vy": 40.0,
+    }
+    blk = encode_asterix_cat048_block([rec1, rec2], sac=1, sic=2)
+    assert blk[0] == 0x30 and struct.unpack_from(">H", blk, 1)[0] == len(blk)
+    # 首条记录带 2B 变长 FSPEC（FX=1 续延）
+    assert (blk[3] & 0x01) == 1 and (blk[4] & 0x01) == 0
+
+    cat, tgts, vids = parse_asterix_block(blk)
+    assert cat == 48 and len(tgts) == 2 and len(vids) == 0
+    t1, t2 = tgts[0], tgts[1]
+    assert abs(t1.x - 6000.0) < 10.0 and abs(t1.y - 8000.0) < 10.0 and abs(t1.z - 1800.0) < 10.0
+    assert t1.cls == "CCA1234", f"I048/240 呼号应优先于 Mode-3/A: {t1.cls}"
+    assert t1.tid == 321, f"I048/161 tid 应为 321，实际 {t1.tid}"
+    assert abs(t1.vx - 35.0) < 0.5 and abs(t1.vy - (-15.0)) < 0.5, (t1.vx, t1.vy)
+    assert t2.cls == "SQ4321" and t2.tid == 12
+    assert abs(t2.vx) < 0.5 and abs(t2.vy - 40.0) < 0.5
+
+    # 未知高位 FRN（>=14）及截断边界检查：绝不越界崩溃
+    # FSPEC 2 字节：FRN 1,4,14 -> byte0=0x91(FRN1,4+FX), byte1=0x02(FRN14,FX=0)
+    rec_high = bytes([0x91, 0x02, 0x01, 0x02]) + struct.pack(">HH", 1280, 16384) + b"\xaa\xbb\xcc"
+    t_high, next_p = parse_asterix_cat048(rec_high, 0)
+    assert t_high is not None and abs(t_high.rng - 9260.0) < 20.0 and next_p <= len(rec_high)
+    # 半截断数据不得崩溃
+    for cut in range(1, len(blk)):
+        _t_cut, _p_cut = parse_asterix_cat048(blk[3: 3 + cut], 0)
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        ast_p = Path(td) / "cat048_icao.bin"
+        ast_p.write_bytes(b"\xde\xad\xbe\xef" + blk)
+        ast_drv = AsterixDriver()
+        ast_drv.open(endpoint=f"file://{ast_p}?chunk=64&interval=0.0&loop=0")
+        fr_ast = None
+        for _ in range(20):
+            try:
+                cur = ast_drv.read()
+            except TransportError:
+                break
+            if cur is not None:
+                fr_ast = cur
+        ast_drv.close()
+        assert fr_ast is not None and len(fr_ast.targets) == 2
+        assert "780A1B" in fr_ast.meta.get("icaos", []), f"meta['icaos'] 应记录 I048/220: {fr_ast.meta}"
+        assert ast_drv._bad >= 1
+
+    # 2. Mode-S DF17 CRC24 (0x1FFF409) 标准向量 & Beast 0x1A 转义 / 坏包拒收 / CPR 精度
+    vec_id = bytes.fromhex("8D4840D6202CC371C32CE0576098")
+    vec_pos = bytes.fromhex("8D40621D58C382D690C8AC2863A7")
+    assert modes_crc24(vec_id) == 0
+    assert modes_crc24(vec_pos) == 0
+    assert modes_crc24(vec_id[:-1] + bytes([vec_id[-1] ^ 0x01])) != 0
+
+    # 构造带 0x1A 字节转义的 Beast 流（含 0x1A 在载荷内的情况）+ 坏 CRC 包 + 双奇偶 CPR
+    ref_lat, ref_lon = 39.9, 116.4
+    lat1, lon1, alt1 = enu_to_geodetic(6000.0, 8000.0, 1800.0, ref_lat, ref_lon, 0.0)
+    # 故意选用包含 0x1A 的 ICAO ("781A2B") 测试载荷内部 0x1A -> 0x1A 0x1A 转义与还原不被 UTF-8 破坏
+    beast_even = encode_adsb_beast_frame(
+        "781A2B", lat1, lon1, alt1 / 0.3048, speed_kn=90.0, track_deg=110.0,
+        callsign="CCA1A2", vr_fpm=640.0, even_odd=0,
+    )
+    beast_odd = encode_adsb_beast_frame(
+        "781A2B", lat1, lon1, alt1 / 0.3048, speed_kn=90.0, track_deg=110.0,
+        callsign="CCA1A2", vr_fpm=640.0, even_odd=1,
+    )
+    # 验证发送流中含有 0x1A 0x1A 转义对（因 ICAO 含 0x1A）
+    assert b"\x1a\x1a" in beast_even, "Beast 载荷内 0x1A 必须转义为 0x1A 0x1A"
+    # 构造一个 CRC24 损坏的 Beast 帧（翻转最后一个非 0x1A 字节前一位）
+    corrupt_df = bytearray(vec_pos)
+    corrupt_df[-1] ^= 0x55
+    bad_beast = b"\x1a\x33" + b"\x00\x01\x02\x03\x04\x05\x80" + bytes(corrupt_df).replace(b"\x1a", b"\x1a\x1a")
+    # 插入 Mode-AC (0x1A 0x31) 与 Mode-S Short (0x1A 0x32) 以及前置脏字节测试完整兼容性
+    mode_ac = b"\x1a\x31" + b"\x00" * 6 + b"\x50" + b"\x12\x34"
+    mode_short = b"\x1a\x32" + b"\x00" * 6 + b"\x60" + b"\x5d\x78\x1a\x1a\x2b\x01\x02\x03"
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        beast_p = Path(td) / "beast_stream.bin"
+        beast_p.write_bytes(b"\xde\xad\xbe\xef" + mode_ac + mode_short + bad_beast + beast_even + beast_odd)
+        b_drv = AdsbDriver()
+        b_drv.open(endpoint=f"file://{beast_p}?lat={ref_lat}&lon={ref_lon}&rmax=100000&chunk=37&interval=0.0&loop=0")
+        last_fr = None
+        for _ in range(40):
+            try:
+                cur = b_drv.read()
+            except TransportError:
+                break
+            if cur is not None:
+                last_fr = cur
+        b_drv.close()
+        assert last_fr is not None and len(last_fr.targets) == 1
+        assert b_drv._bad >= 2, f"应统计前置脏字节与 CRC24 坏包: bad={b_drv._bad}"
+        tgt = last_fr.targets[0]
+        assert tgt.cls == "CCA1A2", f"DF17 TC 1-4 呼号解码失败: {tgt.cls}"
+        assert math.hypot(tgt.x - 6000.0, tgt.y - 8000.0) < 5.0, (
+            f"Beast CPR -> ENU 定位误差超标: ({tgt.x}, {tgt.y})"
+        )
+        assert abs(tgt.z - 1800.0) < 10.0, f"DF17 Q-bit 高度误差超标: {tgt.z}"
+        exp_gs = 90.0 * (1852.0 / 3600.0)
+        assert abs(tgt.speed - exp_gs) < 1.0, (tgt.speed, exp_gs)
+        assert abs(tgt.vz - 640.0 * 0.00508) < 0.5, tgt.vz
+
+    # 3. HardwareSimServer("asterix_cat048" & "adsb_beast") TCP 实时发包验证
+    for proto, magic_byte in (("asterix_cat048", 0x30), ("adsb_beast", 0x1A)):
+        sim_srv = HardwareSimServer(protocol=proto, transport="tcp", port=0, rate_hz=20.0)
+        sim_srv.start()
+        try:
+            rx = bytearray()
+            with socket.create_connection(("127.0.0.1", sim_srv.bound_port), timeout=2.0) as sock:
+                sock.settimeout(0.5)
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl and len(rx) < 128:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    rx.extend(chunk)
+            assert len(rx) > 0 and magic_byte in rx, f"{proto} 未发出预期帧头 0x{magic_byte:02x}"
+            assert len(sim_srv.truth_snapshot()["targets"]) == 3
+        finally:
+            sim_srv.stop()
+
+    # 4. 两个新夹具回归 & manifest.json 核验
+    manifest = json.loads((root / "tests" / "fixtures" / "manifest.json").read_text(encoding="utf-8"))
+    for fname, exp_drv in (("asterix_cat048_full.bin", "asterix"), ("adsb_beast_sample.bin", "adsb")):
+        fix_p = root / "tests" / "fixtures" / fname
+        assert fix_p.exists(), f"缺少夹具文件: {fix_p}"
+        entry = next((m for m in manifest if m.get("file") == fname), None)
+        assert entry is not None and entry.get("driver") == exp_drv, f"manifest.json 缺少 {fname}"
+        assert entry.get("require_3d") is True and entry.get("min_bad", 0) >= 1
+        st_f = verify_capture(
+            fix_p,
+            driver=entry["driver"],
+            chunk=int(entry.get("chunk", 128)),
+            min_frames=int(entry.get("min_frames", 1)),
+            min_targets=int(entry.get("min_targets", 1)),
+            min_bad=entry.get("min_bad"),
+            require_3d=True,
+            enforce_size_limit=True,
+        )
+        assert st_f.has_3d and st_f.bad >= 1
+
+    # 5. eval_sil 两场景闭环考核（steady_ospa < 10.0 且定量可达 < 5.0m，tracks_final == 3）
+    for proto in ("asterix_cat048", "adsb_beast"):
+        res_sil = run_sil_benchmark(protocol=proto, duration_s=1.5, rate_hz=20.0)
+        assert res_sil["protocol"] == proto
+        assert res_sil["frames"] >= 10, f"{proto} 帧数不足: {res_sil}"
+        assert res_sil["bad_frames"] == 0, f"{proto} 不应有错帧: {res_sil}"
+        assert res_sil["steady_ospa"] < 5.0, f"{proto} steady_ospa 超标: {res_sil}"
+        assert res_sil["tracks_final"] == 3, f"{proto} 终态航迹数应收敛至 3: {res_sil}"
+
+    ok("Stage 3 S3-3：ASTERIX CAT048 高位 FRN 与 ADS-B Mode-S Beast 30005 闭环")
+
+
 def main() -> int:
     print("RadarScope 核心测试")
     for fn in (test_codec, test_ld2450_sign, test_pipeline, test_alarm,
@@ -5136,7 +5342,8 @@ def main() -> int:
                test_sil_external_hardware_closed_loop,
                test_final_hardening_m1_to_m6,
                test_stage3_auto_acquire_and_async_fusion,
-               test_stage3_marine_spoke_and_sil):
+               test_stage3_marine_spoke_and_sil,
+               test_stage3_asterix_full_and_adsb_beast):
         fn()
     print(f"\n全部通过：{PASS} 组")
     return 0

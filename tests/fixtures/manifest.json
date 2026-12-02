@@ -59,5 +59,23 @@
     "min_targets": 2,
     "min_bad": 1,
     "require_scan": true
+  },
+  {
+    "file": "asterix_cat048_full.bin",
+    "driver": "asterix",
+    "chunk": 128,
+    "min_frames": 3,
+    "min_targets": 6,
+    "min_bad": 1,
+    "require_3d": true
+  },
+  {
+    "file": "adsb_beast_sample.bin",
+    "driver": "adsb",
+    "chunk": 128,
+    "min_frames": 4,
+    "min_targets": 6,
+    "min_bad": 2,
+    "require_3d": true
   }
 ]
