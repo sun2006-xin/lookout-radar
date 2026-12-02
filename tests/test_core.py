@@ -5233,6 +5233,20 @@ def test_stage3_asterix_full_and_adsb_beast() -> None:
         assert "780A1B" in fr_ast.meta.get("icaos", []), f"meta['icaos'] 应记录 I048/220: {fr_ast.meta}"
         assert ast_drv._bad >= 1
 
+        # 同块 TCP 粘包两帧 CAT048 应按 tid/呼号合并刷新为最新位置，不得翻倍制造假航迹
+        rec1_next = dict(rec1, x=6040.0, y=7980.0)
+        blk_next = encode_asterix_cat048_block([rec1_next, rec2], sac=1, sic=2)
+        coal_p = Path(td) / "cat048_coalesced.bin"
+        coal_p.write_bytes(blk + blk_next)
+        coal_drv = AsterixDriver()
+        coal_drv.open(endpoint=f"file://{coal_p}?chunk=4096&interval=0.0&loop=0")
+        try:
+            fr_coal = coal_drv.read()
+        finally:
+            coal_drv.close()
+        assert fr_coal is not None and len(fr_coal.targets) == 2, f"粘包多块 CAT048 未合并刷新: {fr_coal}"
+        assert fr_coal.targets[0].x > 6025.0, f"应保留同一目标的最新观测值: {fr_coal.targets[0]}"
+
     # 2. Mode-S DF17 CRC24 (0x1FFF409) 标准向量 & Beast 0x1A 转义 / 坏包拒收 / CPR 精度
     vec_id = bytes.fromhex("8D4840D6202CC371C32CE0576098")
     vec_pos = bytes.fromhex("8D40621D58C382D690C8AC2863A7")

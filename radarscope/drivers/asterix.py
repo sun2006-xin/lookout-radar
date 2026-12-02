@@ -325,6 +325,7 @@ class AsterixDriver(RadarDriver):
             return None
 
         all_targets: list[Target] = []
+        keyed_idx: dict[str, int] = {}
         all_icaos: list[str] = []
         last_cat = 0
         fresh_az: tuple[int, int] | None = None
@@ -356,8 +357,23 @@ class AsterixDriver(RadarDriver):
                 self._good += 1
             else:
                 self._bad += 1
-            all_targets.extend(tgts)
-            all_icaos.extend(icaos)
+            for t in tgts:
+                key = (
+                    f"tid:{t.tid}"
+                    if t.tid > 0
+                    else (f"cls:{t.cls}" if t.cls and t.cls != "CAT048" else "")
+                )
+                if key:
+                    if key in keyed_idx:
+                        all_targets[keyed_idx[key]] = t
+                    else:
+                        keyed_idx[key] = len(all_targets)
+                        all_targets.append(t)
+                else:
+                    all_targets.append(t)
+            for hex_id in icaos:
+                if hex_id not in all_icaos:
+                    all_icaos.append(hex_id)
             for sa_deg, ea_deg, cells in vids:
                 if self._scan is None or self._scan.shape[1] != cells.size:
                     self._r = np.linspace(100.0, self._range_max, cells.size, dtype=np.float32)
