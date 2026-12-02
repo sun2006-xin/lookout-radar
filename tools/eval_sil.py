@@ -96,6 +96,7 @@ def run_sil_benchmark(
     eff_duration = (
         2.2 if is_rotating else (2.0 if is_servo else (1.5 if is_airborne else 1.2))
     ) if duration_s is None else float(duration_s)
+    min_target_frames = 72 if (is_servo and duration_s is None) else (45 if (is_rotating and duration_s is None) else 0)
     eff_rate = (30.0 if is_rotating else (40.0 if is_servo else 20.0)) if rate_hz is None else float(rate_hz)
 
     # hardware_sim.py 在反向扫掠 (_servo_dir < 0) 时输出 reported_az = true_az - backlash_deg；
@@ -134,7 +135,14 @@ def run_sil_benchmark(
         rt.clutter_map.enabled = True
         rt.open()
         deadline = time.monotonic() + max(0.1, eff_duration)
-        while time.monotonic() < deadline:
+        hard_deadline = (
+            time.monotonic() + max(eff_duration * 2.5, 5.0)
+            if min_target_frames > 0
+            else deadline
+        )
+        while time.monotonic() < hard_deadline:
+            if len(ospas) >= min_target_frames and time.monotonic() >= deadline:
+                break
             frame = rt.step()
             if frame is None:
                 time.sleep(0.002)
