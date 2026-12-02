@@ -164,7 +164,7 @@ class MarineSpokeDriver(RadarDriver):
         self._az = np.radians(np.linspace(-180.0, 180.0, self.N_AZ, endpoint=False)).astype(np.float32)
         self._r = np.linspace(self.RANGE_MIN, self._range_max, self.N_RNG, dtype=np.float32)
         self._scan = np.zeros((self.N_AZ, self.N_RNG), dtype=np.float32)
-        self._pending: deque[RadarFrame] = deque(maxlen=64)
+        self._pending: deque[RadarFrame] = deque()
         self._good = 0
         self._bad = 0
         self._heading_deg = 0.0
@@ -229,7 +229,9 @@ class MarineSpokeDriver(RadarDriver):
         prev_row: np.ndarray | None = None
 
         for sp in spokes:
-            if abs(sp.range_m - self._range_max) > 0.5 and sp.range_m >= self.RANGE_MIN + 1.0:
+            if (
+                self._r.size == 0 or abs(sp.range_m - float(self._r[-1])) > 0.5
+            ) and sp.range_m >= self.RANGE_MIN + 1.0:
                 self._range_max = float(sp.range_m)
                 self._r = np.linspace(self.RANGE_MIN, self._range_max, self.N_RNG, dtype=np.float32)
                 self._scan.fill(0.0)
@@ -299,13 +301,36 @@ class MarineSpokeDriver(RadarDriver):
         range_max: float | None = None,
         gain: float | None = None,
         tx: bool | None = None,
+        stc: float | None = None,
+        ftc: float | None = None,
         **params,
     ) -> bool:
-        """向 Navico 雷达下发二进制控制指令（0x00/0x01/0x04 + 0xC1），仅写成功后更新本地状态。"""
+        """向 Navico 雷达下发二进制控制指令（0x00/0x01/0x04 + 0xC1），仅全参数合法且写成功后更新本地状态。"""
         if range_max is None and "range" in params:
             range_max = params["range"]
         if tx is None and "paused" in params:
-            tx = not bool(params["paused"])
+            p_val = params["paused"]
+            if not isinstance(p_val, bool):
+                self._last_cmd_status = "invalid_param:paused"
+                return False
+            tx = not p_val
+
+        for key, val in (("stc", stc), ("ftc", ftc)):
+            if val is None:
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                self._last_cmd_status = f"invalid_param:{key}"
+                return False
+            if not math.isfinite(fval):
+                self._last_cmd_status = f"invalid_param:{key}"
+                return False
+            if abs(fval) > 1e-6:
+                self._last_cmd_status = (
+                    f"unsupported_param:{key}(Navico 硬件不支持该调理参数，交由上位机软件后处理)"
+                )
+                return False
 
         pending_range: float | None = None
         if range_max is not None:
@@ -329,9 +354,19 @@ class MarineSpokeDriver(RadarDriver):
             if not math.isfinite(f_gain) or f_gain < 0.0:
                 self._last_cmd_status = "invalid_param:gain"
                 return False
-            pending_gain = max(0.0, min(1.0, f_gain))
+            if f_gain > 1.0:
+                self._last_cmd_status = (
+                    f"unsupported_param:gain={f_gain:g}(Navico 硬件仅支持 0.0..1.0，超限交由上位机软件后处理)"
+                )
+                return False
+            pending_gain = f_gain
 
-        pending_tx: bool | None = bool(tx) if tx is not None else None
+        pending_tx: bool | None = None
+        if tx is not None:
+            if not isinstance(tx, bool):
+                self._last_cmd_status = "invalid_param:tx"
+                return False
+            pending_tx = tx
 
         if pending_range is None and pending_gain is None and pending_tx is None:
             self._last_cmd_status = "empty"
@@ -353,8 +388,16 @@ class MarineSpokeDriver(RadarDriver):
             return False
 
         if pending_range is not None:
+            range_changed = (
+                self._r.size == 0
+                or abs(pending_range - self._range_max) > 0.5
+                or abs(pending_range - float(self._r[-1])) > 0.5
+            )
             self._range_max = pending_range
             self._ctl["range_max"] = pending_range
+            if range_changed:
+                self._r = np.linspace(self.RANGE_MIN, self._range_max, self.N_RNG, dtype=np.float32)
+                self._scan.fill(0.0)
         if pending_gain is not None:
             self._ctl["gain"] = pending_gain
         if pending_tx is not None:

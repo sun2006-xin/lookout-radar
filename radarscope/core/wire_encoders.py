@@ -297,6 +297,10 @@ def encode_navico_spoke_packet(
         parts = [NAVICO_FRAME_PREFIX, bytes((len(batch),))]
         for az_deg, echoes in batch:
             video = _pack_navico_nibbles(echoes)
+            if len(video) > 0xFFFF:
+                raise ValueError(
+                    f"Navico spoke video_len_bytes={len(video)} exceeds 16-bit limit (65535)"
+                )
             scan_no = (int(scan_start) + global_idx) & 0xFFFF
             ts_lo = (global_idx * 10) & 0xFFFF
             hdr = struct.pack(
@@ -308,7 +312,7 @@ def encode_navico_spoke_packet(
                 _deg_to_4096(az_deg),
                 hdg_4096,
                 range_dm,
-                len(video) & 0xFFFF,
+                len(video),
                 ts_lo,
                 0,
             )

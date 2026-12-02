@@ -4903,6 +4903,14 @@ def test_stage3_marine_spoke_and_sil() -> None:
     off2 = 8 + 32 * (24 + 32)
     assert pkt_many[off2: off2 + 7] == NAVICO_FRAME_PREFIX and pkt_many[off2 + 7] == 8
 
+    # 超出 16-bit video_len_bytes (0xFFFF) 应显式抛出 ValueError，禁止静默截断回绕
+    try:
+        encode_navico_spoke_packet([(0.0, np.zeros(131072, dtype=np.float32))], range_m=120.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("video_len_bytes > 0xFFFF 必须抛出 ValueError")
+
     # 2. Navico 控制命令编码与 parse_host_command 识别
     c_tx = encode_navico_control(tx=True)
     c_stby = encode_navico_control(tx=False)
@@ -4950,6 +4958,58 @@ def test_stage3_marine_spoke_and_sil() -> None:
     assert drv.control_state()["tx"] is True
     assert drv.set_control(gain=float("nan")) is False
     assert drv.set_control(range_max=-5.0) is False
+
+    class _RecordingTransport:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+        def write(self, data: bytes) -> None:
+            self.writes.append(bytes(data))
+        def read(self, _n: int = 65536) -> bytes:
+            return b""
+        def close(self) -> None:
+            pass
+
+    rec_tr = _RecordingTransport()
+    drv._tr = rec_tr
+    # 禁止静默截断 gain > 1.0 或吞掉非零 stc/ftc 后返回 True
+    assert drv.set_control(gain=2.0) is False
+    assert len(rec_tr.writes) == 0 and drv.control_state()["gain"] == 1.0
+    assert drv.control_state()["last_cmd_status"]
+    assert drv.set_control(gain=-0.1) is False
+    assert len(rec_tr.writes) == 0 and drv.control_state()["gain"] == 1.0
+    assert drv.set_control(stc=0.5) is False
+    assert len(rec_tr.writes) == 0 and drv.control_state()["gain"] == 1.0
+    assert drv.set_control(ftc=0.3) is False
+    assert len(rec_tr.writes) == 0 and drv.control_state()["gain"] == 1.0
+    assert drv.set_control(gain=0.8, stc=0.5) is False
+    assert len(rec_tr.writes) == 0 and drv.control_state()["gain"] == 1.0
+    assert drv.set_control(gain=0.8, stc=0.0, ftc=0.0) is True
+    assert len(rec_tr.writes) == 1 and abs(drv.control_state()["gain"] - 0.8) < 1e-6
+
+    # 量程切换后 self._r 必须立即同步重建，避免同量程 Spoke 到达时 r_axis 永久错位
+    drv._scan.fill(0.5)
+    assert drv.set_control(range_max=200.0) is True
+    assert abs(float(drv._r[-1]) - 200.0) < 0.5
+    assert float(np.max(drv._scan)) == 0.0
+    pkt_200 = encode_navico_spoke_packet([(10.0, np.ones(64, dtype=np.float32))], range_m=200.0)
+    drv._ingest(pkt_200)
+    fr_200 = drv.read()
+    assert fr_200 is not None and abs(float(fr_200.r_axis[-1]) - 200.0) < 0.5
+    assert abs(float(fr_200.meta["range_m"]) - 200.0) < 0.5
+
+    # 大块读取多帧不应被 deque(maxlen=64) 静默丢弃早期帧
+    bulk_pkts = b"".join(
+        encode_navico_spoke_packet([(float((i * 5) % 360), np.ones(32, dtype=np.float32))], range_m=200.0)
+        for i in range(70)
+    )
+    drv._ingest(bulk_pkts)
+    drained = []
+    while True:
+        fr_i = drv.read()
+        if fr_i is None:
+            break
+        drained.append(fr_i)
+    assert len(drained) == 70, f"大块回放不应丢早期帧: {len(drained)}"
     drv._tr = None
 
     # 4. HardwareSimServer("marine_spoke") TCP + UDP 双向发包与 Navico 控制指令闭环
@@ -4989,10 +5049,17 @@ def test_stage3_marine_spoke_and_sil() -> None:
             assert abs(drv_ctl.control_state()["range_max"] - 140.0) < 1e-6
             fr = None
             dl = time.monotonic() + 2.0
-            while time.monotonic() < dl and fr is None:
-                fr = drv_ctl.read()
+            while time.monotonic() < dl:
+                cand = drv_ctl.read()
+                if cand is not None:
+                    assert abs(float(cand.r_axis[-1]) - float(cand.meta["range_m"])) < 0.5
+                    fr = cand
+                    if abs(float(cand.meta["range_m"]) - 140.0) < 0.5:
+                        break
             assert fr is not None and fr.has_scan and fr.scan.shape == (180, 128)
             assert not validate_frame_meta(fr)
+            assert abs(float(fr.r_axis[-1]) - 140.0) < 0.5
+            assert abs(float(fr.meta["range_m"]) - 140.0) < 0.5
             assert abs(tcp_srv.state()["range_max"] - 140.0) < 0.2
             assert drv_ctl.set_control(tx=False) is True
             time.sleep(0.08)
