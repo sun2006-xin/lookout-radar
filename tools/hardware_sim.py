@@ -512,7 +512,7 @@ class HardwareSimServer:
                 continue
             dt = _clamp(now - last_mono, 0.0, 0.25)
             last_mono = now
-            next_tx = (now + interval) if (now - next_tx > interval * 2.0) else (next_tx + interval)
+            next_tx = (now + interval) if (now - next_tx > interval * 3.0) else (next_tx + interval)
             self._step_and_emit(dt)
 
     def _poll_io(self, timeout_s: float) -> None:
@@ -671,6 +671,11 @@ class HardwareSimServer:
     # 物理推进与协议编码
     # ------------------------------------------------------------------ #
     def _step_and_emit(self, dt: float) -> None:
+        if self.transport == "tcp" and self._world_t0 is None:
+            with self._io_lock:
+                has_clients = bool(self._tcp_clients)
+            if not has_clients:
+                return
         with self._lock:
             paused = self._paused
             if paused:

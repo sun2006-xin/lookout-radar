@@ -719,6 +719,10 @@ class CustomGenericDriver(RadarDriver):
         self._crc_bad = 0
         self._ctl: dict[str, float] = {"gain": 1.0, "stc": 0.0, "ftc": 0.0}
         self._last_cmd_status = ""
+        self._prev_mcu_ts_ms: int | None = None
+        self._prev_was_pose: bool = False
+        self._mcu_t_offset: float | None = None
+        self._last_frame_ts: float = 0.0
 
     def capabilities(self) -> Capabilities:
         spec = self._spec
@@ -757,10 +761,60 @@ class CustomGenericDriver(RadarDriver):
         self._pending.clear()
         self._txt_buf = ""
         self._last_cmd_status = ""
+        self._prev_mcu_ts_ms = None
+        self._prev_was_pose = False
+        self._mcu_t_offset = None
+        self._last_frame_ts = 0.0
         if self._spec.mode in _BINARY_MODES:
             self._dec = _make_decoder(self._spec)
         else:
             self._dec = None
+
+    def _resolve_frame_timestamp(self, mcu_ts_ms: int | None, is_pose: bool = False) -> float:
+        """优先按硬件单调毫秒时钟还原物理帧间隔，防止 TCP 粘包突发把 dt 压扁为 1ms。"""
+        wall_now = time.monotonic()
+        if mcu_ts_ms is None:
+            self._prev_mcu_ts_ms = None
+            self._prev_was_pose = False
+            self._mcu_t_offset = None
+            ts = max(wall_now, self._last_frame_ts)
+            self._last_frame_ts = ts
+            return ts
+
+        mcu_s = float(mcu_ts_ms) / 1000.0
+        if (
+            mcu_ts_ms == self._prev_mcu_ts_ms
+            and self._prev_was_pose
+            and not is_pose
+            and self._last_frame_ts > 0.0
+        ):
+            # 同一硬件时刻的复合报文（如 mcu_car 先 pose 后 polar）共享时间戳，禁止重置偏移
+            self._prev_was_pose = False
+            return self._last_frame_ts
+
+        if (
+            self._prev_mcu_ts_ms is None
+            or self._mcu_t_offset is None
+            or mcu_ts_ms <= self._prev_mcu_ts_ms
+            or (mcu_ts_ms - self._prev_mcu_ts_ms) > 5000
+        ):
+            self._prev_mcu_ts_ms = int(mcu_ts_ms)
+            self._prev_was_pose = is_pose
+            self._mcu_t_offset = wall_now - mcu_s
+            ts = max(wall_now, self._last_frame_ts + 1e-4 if self._last_frame_ts > 0.0 else wall_now)
+            self._last_frame_ts = ts
+            return ts
+
+        self._prev_mcu_ts_ms = int(mcu_ts_ms)
+        self._prev_was_pose = is_pose
+        ts = mcu_s + self._mcu_t_offset
+        if abs(wall_now - ts) > 2.0:
+            self._mcu_t_offset = wall_now - mcu_s
+            ts = wall_now
+        if self._last_frame_ts > 0.0:
+            ts = max(ts, self._last_frame_ts + 1e-4)
+        self._last_frame_ts = ts
+        return ts
 
     def _build_frame(self, caps: Capabilities, tgts: list[Target], extra_meta: dict | None = None) -> RadarFrame:
         meta = {
@@ -771,15 +825,19 @@ class CustomGenericDriver(RadarDriver):
         }
         if extra_meta:
             meta.update(extra_meta)
-        if extra_meta and "carrier_pose" in extra_meta and not tgts and "sweep_dir" not in extra_meta:
+        raw_ts = meta.get("mcu_ts_ms")
+        mcu_ts_ms = int(raw_ts) if isinstance(raw_ts, (int, float)) else None
+        is_pose = bool(extra_meta and "carrier_pose" in extra_meta and not tgts and "sweep_dir" not in extra_meta)
+        frame_ts = self._resolve_frame_timestamp(mcu_ts_ms, is_pose=is_pose)
+        if is_pose:
             return RadarFrame(
-                timestamp=time.monotonic(),
+                timestamp=frame_ts,
                 targets=[],
                 source=self._endpoint,
                 meta=meta,
             )
         f = pipeline.synthesize_scan(caps, tgts)
-        f.timestamp = time.monotonic()
+        f.timestamp = frame_ts
         f.source = self._endpoint
         f.meta = meta
         return f

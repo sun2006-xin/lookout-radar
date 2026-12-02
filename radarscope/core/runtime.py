@@ -96,6 +96,7 @@ class RadarEngineRuntime:
         to_drop: list[int] = []
         for tr in self.tracker.tracks:
             spd = hypot(tr.vx, tr.vy)
+            span = self.tracker.track_meas_span(tr.tid)
             for sx, sy in suppressed_centers:
                 if hypot(tr.x - sx, tr.y - sy) < 0.70 and spd < 0.28:
                     to_drop.append(tr.tid)
@@ -110,6 +111,16 @@ class RadarEngineRuntime:
                 ):
                     to_drop.append(tr.tid)
                     break
+                if span is not None and tr.missed > 0.1:
+                    (ix, iy), (lx, ly), meas_count = span
+                    if (
+                        meas_count >= 2
+                        and hypot(ix - sx, iy - sy) < 0.75
+                        and hypot(lx - sx, ly - sy) < 0.75
+                        and hypot(lx - ix, ly - iy) < 0.75
+                    ):
+                        to_drop.append(tr.tid)
+                        break
         for tid in to_drop:
             self.tracker.drop_track(tid)
 

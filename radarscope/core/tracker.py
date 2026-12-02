@@ -211,6 +211,9 @@ class _TrackInternal:
     branches: list[_KFBranch]
     probs: list[float]
     hits_hist: deque = field(default_factory=lambda: deque(maxlen=5))
+    init_xy: tuple[float, float] = (0.0, 0.0)
+    last_meas_xy: tuple[float, float] = (0.0, 0.0)
+    meas_count: int = 1
 
 
 class Tracker:
@@ -288,6 +291,13 @@ class Tracker:
         removed_state = self._states.pop(tid, None) is not None
         return len(self.tracks) < before or removed_state
 
+    def track_meas_span(self, tid: int) -> tuple[tuple[float, float], tuple[float, float], int] | None:
+        """返回指定航迹的起批/末次原始量测坐标与量测次数，用于杂波源回溯清理。"""
+        st = self._states.get(tid)
+        if st is None:
+            return None
+        return st.init_xy, st.last_meas_xy, st.meas_count
+
     def _make_internal(self, det: Target) -> _TrackInternal:
         x0 = np.array([det.x, det.y, det.z, det.vx, det.vy, det.vz], dtype=np.float64)
         R0 = _cartesian_meas_cov(det.x, det.y, sigma_az_rad=self.sigma_az_rad)
@@ -299,7 +309,14 @@ class Tracker:
         b_man = _KFBranch(x=x0.copy(), P=P0.copy(), q_acc=3.8)
         b_ct = _KFBranch(x=x0.copy(), P=P0.copy(), q_acc=1.8, is_ct=True, omega=0.0)
         hist = deque([True], maxlen=self.confirm_window)
-        return _TrackInternal(branches=[b_cv, b_man, b_ct], probs=[0.70, 0.18, 0.12], hits_hist=hist)
+        xy = (float(det.x), float(det.y))
+        return _TrackInternal(
+            branches=[b_cv, b_man, b_ct],
+            probs=[0.70, 0.18, 0.12],
+            hits_hist=hist,
+            init_xy=xy,
+            last_meas_xy=xy,
+        )
 
     def _predict_xy(self, trk: Target, dt: float) -> tuple[float, float]:
         return trk.x + trk.vx * dt, trk.y + trk.vy * dt
@@ -503,6 +520,8 @@ class Tracker:
             trk.rcs = det.rcs or trk.rcs
             trk.views = det.views
             trk.missed = 0.0
+            st.last_meas_xy = (float(det.x), float(det.y))
+            st.meas_count += 1
 
             if st.hits_hist.maxlen != self.confirm_window:
                 st.hits_hist = deque(st.hits_hist, maxlen=self.confirm_window)

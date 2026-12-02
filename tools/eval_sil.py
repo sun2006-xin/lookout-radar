@@ -97,7 +97,7 @@ def run_sil_benchmark(
         2.2 if is_rotating else (2.0 if is_servo else (1.5 if is_airborne else 1.2))
     ) if duration_s is None else float(duration_s)
     min_target_frames = (
-        72 if (is_servo and eff_duration >= 1.8)
+        82 if (is_servo and eff_duration >= 1.8)
         else (45 if (is_rotating and eff_duration >= 1.8) else 0)
     )
     eff_rate = (30.0 if is_rotating else (40.0 if is_servo else 20.0)) if rate_hz is None else float(rate_hz)

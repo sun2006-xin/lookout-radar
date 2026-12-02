@@ -4398,6 +4398,33 @@ def test_sil_external_hardware_closed_loop() -> None:
     assert res_car["steady_ospa"] < 2.0 and res_car["steady_gospa"] < 3.0, res_car
     assert res_car["tracks_final"] == 3, f"mcu_car 静态墙体杂波未抑制: {res_car}"
 
+    # 9. MCU 硬件时间戳防粘包步长塌缩 & 杂波源起止量测溯源剪枝回归
+    from radarscope.core.custom_proto import CustomGenericDriver, builtin_presets
+    spec_car = next(p for p in builtin_presets() if p.id == "mcu_car")
+    drv_ts = CustomGenericDriver(spec_car)
+    t_p0 = drv_ts._resolve_frame_timestamp(1000, is_pose=True)
+    t_r0 = drv_ts._resolve_frame_timestamp(1000, is_pose=False)
+    t_p1 = drv_ts._resolve_frame_timestamp(1025, is_pose=True)
+    t_r1 = drv_ts._resolve_frame_timestamp(1025, is_pose=False)
+    assert abs(t_r0 - t_p0) < 1e-9, "复合帧 pose/polar 应共享硬件时刻"
+    assert abs((t_r1 - t_r0) - 0.025) < 1e-4, f"TCP 突发连续帧应保持 25ms 物理步长: {t_r1 - t_r0}"
+    t_zero0 = drv_ts._resolve_frame_timestamp(0, is_pose=False)
+    t_zero1 = drv_ts._resolve_frame_timestamp(0, is_pose=False)
+    assert t_zero1 > t_zero0, "常量 0ms 固件时间戳应回退至单调递增时钟"
+
+    rt_span = RadarEngineRuntime(driver_id="sim")
+    rt_span.tracker.update([Target(x=5.0, y=5.0, snr=0.8), Target(x=2.0, y=5.0, snr=0.9)], dt=0.025)
+    rt_span.tracker.update([Target(x=5.12, y=4.95, snr=0.8), Target(x=3.5, y=5.0, snr=0.9)], dt=0.025)
+    rt_span.tracker.update([], dt=0.25)
+    for tr_item in rt_span.tracker.tracks:
+        if tr_item.x > 4.5:
+            tr_item.vx = 1.4  # 模拟波束边缘跳变引起的虚高速度
+            tr_item.vy = -0.6
+    rt_span._prune_static_tracks([(5.05, 5.0)])
+    assert len(rt_span.tracker.tracks) == 1 and rt_span.tracker.tracks[0].x < 4.5, (
+        f"起止量测均落杂波源的航迹应被剪枝: {rt_span.tracker.tracks}"
+    )
+
     ok("Task 9: 全链路 SIL 闭环考核门禁（runtime 标定/位姿/调理 + ti_mmwave/mcu_servo/mcu_car OSPA 验证）")
 
 
