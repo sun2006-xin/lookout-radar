@@ -189,6 +189,10 @@ class MainWindow(ConnectionController, ExportController,
     # ================================================================== #
     def _build_ui(self) -> None:
         self.ppi = PPIWidget()
+        self.ppi.set_empty_hint(
+            "尚未接入嵌入式雷达",
+            "请在上方选择「实测模块」驱动与串口 / TCP 端点后点击「连接」；\n如需无硬件仿真或电子战演练，请切至顶部「🧪 仿真与拓展工作台」。",
+        )
         self.ppi.targetPicked.connect(self._on_target_picked)
         self.ascope = AScopeWidget()
         self.bscope = BScopeWidget()
@@ -389,9 +393,9 @@ class MainWindow(ConnectionController, ExportController,
         self.btn_page_host.setCheckable(True)
         self.btn_page_host.setChecked(True)
         self.btn_page_host.setToolTip("主监控页：真实硬件直连 / RX HEX / 协议语义树 / .bin 原始抓包与 PPI·A显·B显")
-        self.btn_page_lab = QPushButton("🧪 仿真实验室与拓展中心")
+        self.btn_page_lab = QPushButton("🧪 仿真与拓展工作台")
         self.btn_page_lab.setCheckable(True)
-        self.btn_page_lab.setToolTip("仿真页：外部在环硬件发包台 / 物理衰落与故障注入 / 内置数字孪生与未来管线拓展")
+        self.btn_page_lab.setToolTip("独立仿真台：自带 PPI/A显/RHI/RD 雷达画面 · 场景与电子战 · 高保真物理实验 · HIL 发包联调")
         self._page_btn_grp = QButtonGroup(self)
         self._page_btn_grp.setExclusive(True)
         self._page_btn_grp.addButton(self.btn_page_host, 0)
@@ -424,6 +428,9 @@ class MainWindow(ConnectionController, ExportController,
         for key, text in (("sim", "模拟与演示"), ("device", "实测模块"),
                           ("fusion", "多设备融合"), ("replay", "数据回放")):
             self.src_combo.addItem(text, key)
+        sim_row = self.src_combo.findData("sim")
+        if sim_row >= 0 and hasattr(self.src_combo.view(), "setRowHidden"):
+            self.src_combo.view().setRowHidden(sim_row, True)
         self.src_combo.currentIndexChanged.connect(self._on_source_changed)
         tb.addWidget(self.src_combo)
 
@@ -601,7 +608,8 @@ class MainWindow(ConnectionController, ExportController,
         self.btn_clip.setCheckable(True)
         self.btn_clip.setToolTip("按固定间隔把雷达画面存成 PNG 序列，用于复盘")
         self.btn_clip.toggled.connect(self._toggle_record)
-        tb.addWidget(self.btn_clip)
+        self._act_btn_clip = tb.addWidget(self.btn_clip)
+        self._act_btn_clip.setVisible(False)
 
         self.btn_mission = QPushButton("任务录制")
         self.btn_mission.setCheckable(True)
@@ -613,7 +621,8 @@ class MainWindow(ConnectionController, ExportController,
         self.btn_mute.setCheckable(True)
         self.btn_mute.setToolTip("临时屏蔽告警提示音（界面与事件仍然记录）")
         self.btn_mute.toggled.connect(self._toggle_mute)
-        tb.addWidget(self.btn_mute)
+        self._act_btn_mute = tb.addWidget(self.btn_mute)
+        self._act_btn_mute.setVisible(False)
 
         self.btn_zone = QPushButton("画警戒区")
         self.btn_zone.setCheckable(True)
@@ -726,6 +735,8 @@ class MainWindow(ConnectionController, ExportController,
         m_file = self.menuBar().addMenu("文件(&F)")
         self._m_file = m_file
         m_file.addAction("一键任务录制", lambda: self.btn_mission.toggle())
+        m_file.addAction("录制屏幕（PNG 序列）", lambda: self.btn_clip.toggle())
+        m_file.addAction("静音告警提示音", lambda: self.btn_mute.toggle())
         m_file.addAction("任务包回放与参数对比…", self._open_mission_compare)
         m_file.addSeparator()
         m_file.addAction("导出事件日志…", self._export_log)
@@ -1056,13 +1067,14 @@ class MainWindow(ConnectionController, ExportController,
             self.pal_combo.setCurrentIndex(idx)
         did = self.settings.value("driver", "", type=str)
         cls = available_drivers().get(did) if did else None
-        if cls is not None:
+        if cls is not None and getattr(cls, "source", "device") != "sim":
             si = self.src_combo.findData(getattr(cls, "source", "device"))
             if si >= 0:
                 self.src_combo.blockSignals(True)
                 self.src_combo.setCurrentIndex(si)
                 self.src_combo.blockSignals(False)
         else:
+            did = ""
             si = self.src_combo.findData("device")
             if si >= 0:
                 self.src_combo.blockSignals(True)
@@ -1091,9 +1103,11 @@ class MainWindow(ConnectionController, ExportController,
         self._update_source_pill()
 
     def switch_page(self, index: int) -> None:
-        """在 Page 1（嵌入式雷达上位机）与 Page 2（仿真实验室与拓展中心）之间切换。"""
+        """在 Page 1（嵌入式雷达上位机）与 Page 2（独立仿真与拓展工作台）之间切换。"""
         idx = 0 if int(index) == 0 else 1
         docks = (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near)
+        if hasattr(self, "_m_scene"):
+            self._m_scene.menuAction().setVisible(idx == 1)
         if idx == 1:
             if self._current_page == 0:
                 self._host_dock_states = {dk: bool(dk.isVisible()) for dk in docks}
@@ -1105,8 +1119,12 @@ class MainWindow(ConnectionController, ExportController,
                     tb.setVisible(False)
             for dk in docks:
                 dk.hide()
+            if hasattr(self, "lab_workspace"):
+                self.lab_workspace.set_page_active(True)
         else:
             self._current_page = 0
+            if hasattr(self, "lab_workspace"):
+                self.lab_workspace.set_page_active(False)
             self._page_stack.setCurrentIndex(0)
             self.btn_page_host.setChecked(True)
             for tb in (getattr(self, "_tb_conn", None), getattr(self, "_tb_disp", None)):
@@ -1130,22 +1148,27 @@ class MainWindow(ConnectionController, ExportController,
         self._update_source_pill()
 
     def _update_source_pill(self) -> None:
-        """诚实更新顶部数据来源徽标，严禁将外部/内置仿真误标为实测硬件。"""
+        """诚实更新顶部数据来源徽标，区分上位机硬件链路与仿真工作台状态。"""
         pill = getattr(self, "lbl_source_pill", None)
         if pill is None:
+            return
+        if getattr(self, "_current_page", 0) == 1 and hasattr(self, "lab_workspace"):
+            twin_name = self.lab_workspace.cb_twin.currentText()
+            sc_name = self.lab_workspace.cb_scenario.currentText()
+            pill.setText(f"🧪 专属仿真工作台 · {sc_name} · {twin_name}")
             return
         drv = getattr(self, "driver", None)
         hw_ep = str(getattr(self, "_hw_sim_endpoint", "") or "")
         ep = self.endpoint_combo.currentText().strip() if hasattr(self, "endpoint_combo") else ""
         if drv is None:
             if hw_ep:
-                pill.setText(f"🟡 外部仿真台待接入 · {hw_ep}")
+                pill.setText(f"🟡 外部发包台待接入 · {hw_ep}")
             else:
                 pill.setText("⚪ 未连接 · 实测硬件就绪")
             return
         name = getattr(getattr(self, "caps", None), "name", "") or getattr(drv, "label", "") or getattr(drv, "id", "设备")
         if hw_ep and ep == hw_ep:
-            pill.setText(f"🧪 外部物理仿真 · {name} @ {ep}")
+            pill.setText(f"🧪 HIL 联调流 · {name} @ {ep}")
         elif bool(getattr(drv, "simulated", False)):
             pill.setText(f"🎭 内置数字孪生 · {name}")
         elif ep.lower().startswith("file://") or ep.lower().endswith((".bin", ".rad")):
@@ -1154,7 +1177,7 @@ class MainWindow(ConnectionController, ExportController,
             pill.setText(f"🟢 真实硬件直连 · {name}")
 
     def _on_lab_sim_launch_requested(self, proto: str, port: int, opts: dict) -> None:
-        """从 Page 2 仿真实验室一键启动外部高保真硬件发包台并接入主链路。"""
+        """从 Page 2 外部协议发包台启动真实 Socket 流并接入 Page 1 主链路。"""
         self._on_sim_launch_requested(proto, port, **(opts or {}))
         ep = str(getattr(self, "_hw_sim_endpoint", "") or "")
         if not ep:
@@ -1164,22 +1187,14 @@ class MainWindow(ConnectionController, ExportController,
         self._connect(silent=True)
         if self.driver is not None:
             self.lab_workspace.set_sim_status(
-                f"✅ 已启动并接入主链路 · {proto} @ {ep}（可切回上位机页查看）",
+                f"✅ 正在向 Page 1 发送 {proto} @ {ep}（可在顶部切回上位机页查看解析）",
                 running=True,
             )
         self._update_source_pill()
 
-    def _on_lab_scenario_launch(self, drv_id: str, sc_id: str) -> None:
-        """从 Page 2 启动内置数字孪生/多站沙盘并切换回 Page 1 显控。"""
-        want_src = "fusion" if drv_id == "multi_demo" else "sim"
-        si = self.src_combo.findData(want_src)
-        if si >= 0:
-            self.src_combo.setCurrentIndex(si)
-        di = self.drv_combo.findData(drv_id)
-        if di >= 0:
-            self.drv_combo.setCurrentIndex(di)
-        self._apply_scenario(sc_id)
-        self.switch_page(0)
+    def _on_lab_scenario_launch(self, _drv_id: str, _sc_id: str) -> None:
+        """响应 Page 2 本地仿真场景切换：留在仿真工作台本地运行，不强跳回 Page 1。"""
+        self._update_source_pill()
 
     def _open_lab_tool(self, tool_key: str) -> None:
         """打开 Page 2 指向的专项工具/面板。"""
@@ -1425,6 +1440,8 @@ class MainWindow(ConnectionController, ExportController,
         self.waterfall.set_palette(key)
         self.rdscope.set_palette(key)
         self.rhiscope.set_palette(key)
+        if hasattr(self, "lab_workspace"):
+            self.lab_workspace.set_palette(key)
 
     def _on_orientation_changed(self, *_args) -> None:
         self.ppi.set_orientation(self.btn_north.isChecked(), self.heading_spin.value())
@@ -2422,6 +2439,8 @@ class MainWindow(ConnectionController, ExportController,
             self._watchdog_timer.stop()
         if hasattr(self, "_native_style_timer"):
             self._native_style_timer.stop()
+        if hasattr(self, "lab_workspace"):
+            self.lab_workspace.shutdown()
         if getattr(self, "_sim_dlg", None) is not None:
             self._sim_dlg.close()
         self._want_connect = False

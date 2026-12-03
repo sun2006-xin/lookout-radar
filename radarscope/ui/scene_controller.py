@@ -186,6 +186,14 @@ class SceneAndMapController:
                     self._apply_caps(drv.resolve_capabilities())
 
     def _apply_scenario(self, key: str, suggested_range: float = 0.0) -> None:
+        if getattr(self, "_current_page", 0) == 1 and hasattr(self, "lab_workspace"):
+            if key == "none":
+                self.lab_workspace.apply_scenario("sim", "patrol")
+            else:
+                prof = recommended_profile(key) or {}
+                self.lab_workspace.apply_scenario(str(prof.get("sim_driver") or "sim"), key)
+            return
+
         prof = recommended_profile(key)
         want_drv = prof.get("sim_driver") if prof else None
         want_mode = prof.get("sim_mode") if prof else None

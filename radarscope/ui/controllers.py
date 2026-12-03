@@ -461,6 +461,8 @@ class ConnectionController:
         self.btn_conn.setText("连接")
         self.btn_conn.setChecked(False)
         self.status_left.setText("已断开")
+        if hasattr(self, "ppi") and hasattr(self.ppi, "reset_empty_state"):
+            self.ppi.reset_empty_state()
         try:
             self.history.refresh()
         except Exception:

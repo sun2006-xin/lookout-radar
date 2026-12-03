@@ -190,3 +190,93 @@ def sample_thermal_false_alarms(
         snr = max(0.08, min(0.38, 0.12 + 0.18 * rng.expovariate(2.5)))
         out.append((r * math.sin(az), r * math.cos(az), snr))
     return out
+
+
+def apply_realistic_physics_to_frame(
+    frame,
+    cfg: RealisticPhysicsConfig,
+    walls: Sequence[tuple[float, float, float, float]],
+    rng: random.Random,
+    *,
+    fov_deg: float = 360.0,
+    range_max: float = 12.0,
+) -> None:
+    """将 Swerling 起伏、雨衰、遮挡阴影、二跳多径鬼影与接收机热噪直接叠加到 RadarFrame（纯算法，零 UI）。"""
+    if not cfg.enabled or frame is None:
+        return
+
+    import numpy as np
+    from .model import Target
+
+    rmax = max(1.0, float(range_max))
+    if frame.targets:
+        updated: list[Target] = []
+        raw_tgts: list[tuple[int, float, float, float, float, float, float]] = []
+        for idx, t in enumerate(frame.targets, start=1):
+            tx, ty = float(t.x), float(t.y)
+            tid = int(getattr(t, "tid", idx) or idx)
+            snr = float(getattr(t, "snr", 0.7) or 0.7)
+            rcs = max(0.1, float(getattr(t, "rcs", snr) or snr))
+            r_m = math.hypot(tx, ty)
+            fluct = radar_eq_swerling_energy(r_m, 1.0, rmax, cfg, rng)
+            occluded = bool(cfg.occlusion and walls and ray_occluded_by_walls(tx, ty, walls, obstacle_radius=max(0.35, rmax * 0.04)))
+            eff_snr = max(0.04, min(1.0, snr * (0.14 if occluded else 1.0) * max(0.35, min(1.4, fluct))))
+            nx, ny = apply_sensor_noise(tx, ty, cfg, rng)
+            updated.append(
+                Target(
+                    x=nx,
+                    y=ny,
+                    vx=float(getattr(t, "vx", 0.0)),
+                    vy=float(getattr(t, "vy", 0.0)),
+                    snr=eff_snr,
+                    tid=tid,
+                    z=float(getattr(t, "z", 0.0)),
+                    el_deg=float(getattr(t, "el_deg", 0.0)),
+                    rcs=rcs,
+                    cls=str(getattr(t, "cls", "")),
+                    threat=int(getattr(t, "threat", 0) or 0),
+                )
+            )
+            if not occluded:
+                raw_tgts.append((tid, nx, ny, float(getattr(t, "z", 0.0)), float(getattr(t, "vx", 0.0)), float(getattr(t, "vy", 0.0)), rcs))
+        if cfg.multipath and walls:
+            for gid, gx, gy, gz, gvx, gvy, grcs in multipath_ghost_scatterers(raw_tgts, walls, rmax, max_ghosts=4):
+                updated.append(
+                    Target(x=gx, y=gy, vx=gvx, vy=gvy, snr=max(0.18, min(0.55, grcs)), tid=gid, z=gz, cls="ghost")
+                )
+        for fx, fy, fsnr in sample_thermal_false_alarms(0.5, rmax, fov_deg, cfg, rng, max_fa=3):
+            updated.append(Target(x=fx, y=fy, snr=fsnr, tid=-1, cls="noise"))
+        frame.targets = updated
+
+    if frame.has_scan and frame.scan is not None and frame.r_axis is not None:
+        scan = np.array(frame.scan, dtype=np.float32, copy=True)
+        rain_mmh = max(0.0, float(cfg.rain_mmh))
+        if rain_mmh > 0.5:
+            atten = np.exp(-0.0022 * rain_mmh * np.maximum(0.0, frame.r_axis.astype(np.float32)))
+            if scan.ndim == 2 and atten.shape[0] == scan.shape[1]:
+                scan *= atten[None, :]
+            elif scan.ndim == 1 and atten.shape[0] == scan.shape[0]:
+                scan *= atten
+        noise_amp = max(0.0, float(cfg.noise_level) * 0.22 + rain_mmh * 0.0018)
+        if noise_amp > 0.005:
+            np_rng = np.random.default_rng(rng.randrange(0, 1 << 30))
+            speckle = np_rng.exponential(scale=noise_amp * 0.45, size=scan.shape).astype(np.float32)
+            mask = np_rng.random(scan.shape) < min(0.35, 0.05 + cfg.noise_level * 0.25 + rain_mmh * 0.002)
+            scan = np.clip(scan + np.where(mask, speckle, 0.0), 0.0, 1.0)
+        if cfg.occlusion and walls and frame.az_axis is not None and scan.ndim == 2:
+            az_ax = frame.az_axis
+            r_ax = frame.r_axis
+            for wx, wy, _wz, _wrcs in walls:
+                w_rng = math.hypot(wx, wy)
+                if w_rng < 0.3 or w_rng >= rmax * 0.95:
+                    continue
+                w_az = math.atan2(wx, wy)
+                d_az = np.abs((az_ax - w_az + math.pi) % (2.0 * math.pi) - math.pi)
+                az_mask = d_az <= 0.10
+                r_mask = r_ax > (w_rng + 0.35)
+                if np.any(az_mask) and np.any(r_mask):
+                    scan[np.ix_(az_mask, r_mask)] *= 0.16
+                w_idx = int(np.argmin(np.abs(r_ax - w_rng)))
+                if np.any(az_mask):
+                    scan[az_mask, w_idx] = np.maximum(scan[az_mask, w_idx], 0.85)
+        frame.scan = scan

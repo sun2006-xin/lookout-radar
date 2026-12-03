@@ -143,6 +143,9 @@ class PPIWidget(QWidget):
         self.tau = 1.1 / log(2.0)   # 余晖时间常数（半衰期 1.1 s），秒
         self._disp_buf: np.ndarray | None = None
         self._img_dirty = True
+        self._has_drawn_frame = False
+        self._empty_hint_title = ""
+        self._empty_hint_sub = ""
 
     def set_persistence_seconds(self, sec: float) -> None:
         """设置物理余晖半衰期（秒），内部换算指数衰减时间常数 tau = sec / ln(2)。"""
@@ -283,6 +286,7 @@ class PPIWidget(QWidget):
 
         self._tracks = list(tracks)
         self._update_trails(self._tracks)
+        self._has_drawn_frame = True
         self._img_dirty = True
         self.update()
 
@@ -410,9 +414,53 @@ class PPIWidget(QWidget):
         self._draw_ebl(p, cx, cy, R, pal)
         self._draw_probe(p, pal)
         self._draw_frame_badge(p, pal)
+        if not self._has_drawn_frame and self._empty_hint_title:
+            self._draw_empty_hint(p, cx, cy, R, pal)
 
         p.setPen(QPen(QColor(0, 0, 0, 0)))
         p.end()
+
+    def set_empty_hint(self, title: str, subtitle: str = "") -> None:
+        """设置无信号接入时的空态引导文案。"""
+        self._empty_hint_title = str(title or "")
+        self._empty_hint_sub = str(subtitle or "")
+        self.update()
+
+    def reset_empty_state(self) -> None:
+        """断开链路后恢复空态引导展示。"""
+        self._has_drawn_frame = False
+        self._tracks.clear()
+        self._trails.clear()
+        self._rel_trails.clear()
+        self._cflat.fill(0.0)
+        self._img_dirty = True
+        self.update()
+
+    def _draw_empty_hint(self, p: QPainter, cx: float, cy: float, R: float, pal: dict) -> None:
+        cw = min(max(240.0, R * 1.15), 360.0)
+        ch = 92.0
+        rect = QRectF(cx - cw * 0.5, cy - ch * 0.5, cw, ch)
+        bg_c = QColor(*pal["bg"])
+        light_bg = bg_c.lightness() > 140
+        card_fill = QColor(255, 255, 255, 218) if light_bg else QColor(15, 23, 42, 210)
+        border_col = QColor(*pal["grid"])
+        p.save()
+        p.setPen(QPen(border_col, 1.0))
+        p.setBrush(card_fill)
+        p.drawRoundedRect(rect, 10.0, 10.0)
+        title_f = QFont("Microsoft YaHei UI", 10, QFont.Bold)
+        sub_f = QFont("Microsoft YaHei UI", 8)
+        p.setFont(title_f)
+        p.setPen(QPen(QColor(*pal["text"])))
+        p.drawText(QRectF(rect.left() + 12, rect.top() + 12, rect.width() - 24, 24),
+                   Qt.AlignCenter, self._empty_hint_title)
+        if self._empty_hint_sub:
+            p.setFont(sub_f)
+            sub_col = QColor(*pal["dim"]) if "dim" in pal else QColor(*pal["text"])
+            p.setPen(QPen(sub_col))
+            p.drawText(QRectF(rect.left() + 14, rect.top() + 38, rect.width() - 28, 44),
+                       Qt.AlignCenter | Qt.TextWordWrap, self._empty_hint_sub)
+        p.restore()
 
     # ------------------------------------------------------------------ #
     def set_alarm_zones(

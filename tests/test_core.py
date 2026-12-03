@@ -5721,7 +5721,7 @@ def test_lab_workspace_widget() -> None:
 
     app = _ensure_qt_app()
     lab = LabWorkspaceWidget()
-    lab.resize(980, 720)
+    lab.resize(1100, 740)
     lab.show()
     app.processEvents()
 
@@ -5736,6 +5736,26 @@ def test_lab_workspace_widget() -> None:
     lab.scenarioLaunchRequested.connect(lambda d, s: scenarios.append((d, s)))
     lab.openToolRequested.connect(tools_opened.append)
     lab.switchToHostRequested.connect(lambda: back_hits.append(True))
+
+    # 专属仿真雷达自带 PPI / A显 / 航迹与实时物理闭环，无需回跳 Page 1
+    lab.set_page_active(True)
+    dl_sim = time.monotonic() + 1.5
+    while time.monotonic() < dl_sim and not lab.sim_ppi._has_drawn_frame:
+        app.processEvents()
+        time.sleep(0.02)
+    assert lab.sim_ppi._has_drawn_frame is True, "仿真工作台启动应自带就绪的专属 PPI 雷达帧"
+    lab.apply_scenario("sim_furuno", "marine")
+    assert lab._sim_caps.range_max >= 1500.0
+    lab._apply_physics_preset(True, 3, 45.0, 0.35, True, True)
+    before_obj = len(lab._station.objects)
+    lab.sim_ppi.simTargetInjectRequested.emit(12.0, 24.0)
+    assert len(lab._station.objects) > before_obj, "在仿真 PPI Shift+点击应本地注入目标"
+    got_sim_fr = None
+    dl_f = time.monotonic() + 0.8
+    while time.monotonic() < dl_f and got_sim_fr is None:
+        got_sim_fr = lab._step_simulation()
+        time.sleep(0.03)
+    assert got_sim_fr is not None
 
     lab.sp_port.setValue(9321)
     lab.sp_rain.setValue(25.0)
@@ -5757,7 +5777,7 @@ def test_lab_workspace_widget() -> None:
     assert cmds[-1] == "INJECT FAULT kind=crc_burst count=5"
 
     lab.scenario_buttons[0].click()
-    assert len(scenarios) == 1
+    assert len(scenarios) >= 2
 
     lab.btn_open_ew.click()
     assert tools_opened == ["ew"]
@@ -5770,6 +5790,7 @@ def test_lab_workspace_widget() -> None:
 
     pm = lab.grab()
     assert not pm.isNull() and pm.width() > 0 and pm.height() > 0
+    lab.shutdown()
     lab.close()
     app.processEvents()
 
@@ -5787,7 +5808,7 @@ def test_two_page_host_and_lab_workflow() -> None:
     app = _ensure_qt_app()
     s = QSettings("RadarScope", "Console")
     prev_drv = s.value("driver", None)
-    s.remove("driver")
+    s.setValue("driver", "sim")
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
@@ -5798,21 +5819,31 @@ def test_two_page_host_and_lab_workflow() -> None:
     try:
         app.processEvents()
         assert w._current_page == 0
-        assert w.src_combo.currentData() == "device", f"首次进入上位机页应默认停留在实测模块: {w.src_combo.currentData()}"
+        assert w.src_combo.currentData() == "device", f"即使旧配置存了 sim，上位机页也应强制落在实测模块: {w.src_combo.currentData()}"
+        sim_row = w.src_combo.findData("sim")
+        assert sim_row >= 0 and w.src_combo.view().isRowHidden(sim_row), "上位机源下拉应隐藏 sim 演示项"
+        assert w._m_scene.menuAction().isVisible() is False, "上位机页顶栏应隐藏场景(N)菜单"
         assert w.link_console.sim_box.isVisible() is False, "纯上位机页侧栏应隐藏内嵌仿真发射台"
         assert w.btn_scene.isVisible() is False, "日常上位机页应隐藏场景玩具按钮"
         assert w.dock_scope.isVisible() is True and w.dock_link.isVisible() is True
         assert w.dock_near.isVisible() is False
         assert "实测硬件" in w.lbl_source_pill.text()
 
-        # 切换到 Page 2：全宽展示仿真实验室并隐藏右侧 Dock
+        # 切换到 Page 2：全宽展示独立仿真雷达工作台，并显示场景(N)菜单
         w.btn_page_lab.click()
         app.processEvents()
         assert w._current_page == 1
+        assert w._m_scene.menuAction().isVisible() is True, "切入仿真页时顶栏应显示场景(N)菜单"
         assert w.dock_scope.isVisible() is False and w.dock_link.isVisible() is False
         assert w.lab_workspace.isVisible() is True
 
-        # 从 Page 2 启动 mcu_servo 外部物理仿真并自动接入上位机
+        # Page 2 点击场景卡片直接在本地仿真雷达运行，绝不强制跳回 Page 1
+        w.lab_workspace.scenario_buttons[1].click()
+        app.processEvents()
+        assert w._current_page == 1, "仿真页切换场景应留在仿真页本地演练"
+        assert w.driver is None, "仿真页本地场景不应劫持 Page 1 上位机驱动"
+
+        # 从 Page 2 HIL 选项卡启动 mcu_servo 外部物理仿真并送往 Page 1
         idx_mcu = w.lab_workspace.cb_protocol.findData("mcu_servo")
         assert idx_mcu >= 0
         w.lab_workspace.cb_protocol.setCurrentIndex(idx_mcu)
@@ -5821,8 +5852,7 @@ def test_two_page_host_and_lab_workflow() -> None:
         w.lab_workspace.btn_launch_sim.click()
         app.processEvents()
 
-        assert w.driver is not None and w.reader is not None, "从实验室启动仿真应自动接入主链路"
-        assert "外部物理仿真" in w.lbl_source_pill.text()
+        assert w.driver is not None and w.reader is not None, "从实验室启动 HIL 发包应接入主链路"
 
         # 在线注入动态目标与 CRC 错帧脉冲
         w.lab_workspace.btn_inject_target.click()
@@ -5835,10 +5865,12 @@ def test_two_page_host_and_lab_workflow() -> None:
             time.sleep(0.02)
         assert w._frames >= 3, f"上位机应从外部物理仿真收到实测解析帧: frames={w._frames}"
 
-        # 切回 Page 1 上位机监控页：停靠区恢复显示
+        # 切回 Page 1 上位机监控页：停靠区恢复显示且隐藏场景菜单
         w.btn_page_host.click()
         app.processEvents()
         assert w._current_page == 0
+        assert w._m_scene.menuAction().isVisible() is False
+        assert "HIL" in w.lbl_source_pill.text()
         assert w.dock_scope.isVisible() is True and w.dock_link.isVisible() is True
     finally:
         w.close()
