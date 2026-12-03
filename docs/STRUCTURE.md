@@ -1,7 +1,7 @@
 # 项目文件具体解释
 
 > 一个文件只干一件事。想定位模块职责或改动入口可先查下表。
-> 源码 34 588 行（约 34 600 行） / 96 个 Python 文件 / 70 组核心单元测试（不含依赖与打包产物）。
+> 源码约 36 000 行 / 98 个 Python 文件 / 74 组核心单元测试（不含依赖与打包产物）。
 > 产品名「瞭望 Lookout」，Python 包名 `radarscope`，版本号见 `radarscope/version.py`（当前 `2.0.0`）。
 >
 > 配套：[ARCHITECTURE.md](ARCHITECTURE.md) 架构与数据契约 · [ROADMAP.md](ROADMAP.md) 开发路线图（含 Stage 1~3 软件线落地与硬件门禁）。
@@ -26,7 +26,7 @@
 
 | 目录 | 内容 |
 |---|---|
-| `radarscope/` | Python 包：`core/`（32 文件）、`drivers/`（16 文件，注册 30 个驱动 ID）、`ui/`（30 文件）、`paths.py`、`version.py`（`__version__` 与 Release 检查） |
+| `radarscope/` | Python 包：`core/`（33 文件）、`drivers/`（16 文件，注册 30 个驱动 ID）、`ui/`（31 文件）、`paths.py`、`version.py`（`__version__` 与 Release 检查） |
 | `assets/` | `logo.png`（512 透明底）、`app.ico`（7 尺寸）、`demo-v1.1.gif`（20 帧演示）；由 `tools/make_*.py` 生成 |
 | `dist/Lookout/` | 打包产物：`Lookout.exe` + `_internal/` + `plugins/`。可删，重打包生成 |
 | `data/` | 运行时生成，**不进版本库**：见下表 |
@@ -80,6 +80,7 @@
 | `i18n.py` | 轻量中英文双语字典与 `tr(key)` 运行时语言切换（ROADMAP D3） | 零外部 Qt Linguist `.qm` 依赖 |
 | `report.py` | 会话汇总报表导出：自包含含 SVG 航迹散点图的 HTML 与 CSV 汇总（ROADMAP D2） | 零 ReportLab/WeasyPrint 重量级依赖 |
 | `sim_targets.py` | 模拟电子站引擎：`ElectronicStation` 动态/行业场景 + 多战场电子对抗（空/海/城/车态势、SSJ/SOJ、压制/DRFM/RGPO/VGPO/箔条/ISRJ + ECCM 捷变/SLC 副瓣对消） | `set_scenario()`、`set_ew_environment()`、`inject()`、`merge_into_frame()`、`compute_ew_metrics()` |
+| `sim_physics.py` | 高保真外部仿真物理内核（零 PyQt5）：$R^{-4}$ 路径衰减、Swerling 0/1/3 RCS 起伏、射线墙体遮挡阴影、二跳镜面多径鬼影、Marshall-Palmer 雨衰、接收机热噪虚警与量测扰动 | `RealisticPhysicsConfig`、`ray_occluded_by_walls()`、`multipath_ghost_scatterers()`、`radar_eq_swerling_energy()` |
 | `radar_profiles.py` | 真实雷达物理参数数字孪生库（TI AWR1843 / HLK-LD2450 / Furuno X波段 / Ouster OS1-64 / 机载 AESA）+ 雷达方程 / Swerling 起伏 / K-分布海杂波 / Weibull 城市杂波 | `RADAR_PROFILES`、`radar_snr_db()`、`generate_clutter_matrix()` |
 | `custom_proto.py` | 零代码通用协议解析引擎：**11 套开箱预设**（NMEA `$--TTM`、CSV/极坐标 `$SCAN`、JSON 行流、TI/TF/CAN-UDP/Modbus 二进制帧、`mcu_servo`/`mcu_car` `AA 55` 变长极坐标+位姿帧）+ `tx_templates` 下行支持 | `builtin_presets()`、`preview_sample()`、`build_driver_class()`、`parse_mcu_polar_packet()` |
 | `wire_encoders.py` | 严格对齐公开 ICD 的纯 Python 线协议编码库（TI mmWave TLV 1/2/7/1010/1020、HLK-LD2450 30B、LD19 47B CRC8 `0x4D`、MCU `AA 55` 极坐标/位姿/控制、Navico BR24/4G Spoke + `0xC1`、ASTERIX CAT 048 全量 FRN、ADS-B Beast 30005 + CRC24） | 零 PyQt5，供 `tools/hardware_sim.py`、抓包夹具生成与单元测试共用 |
@@ -127,8 +128,8 @@
 | 文件 | 具体职责 | 关键入口 / 改动注意 |
 |---|---|---|
 | `__init__.py` | `radarscope.ui` 包导出入口（导出 `MainWindow`） | 保持轻量，禁止在此引入串口或二进制解包逻辑 |
-| `mainwindow.py` | 编排：工具栏、菜单、页签、帧分发、主题应用、双向锁定与状态遥测 | 继承四个控制器 mixin。**新功能优先放进 `controllers.py` 或 `scene_controller.py`**，别让这里再膨胀 |
-| `controllers.py` | 三个 mixin + `ReaderThread` + `PRESET_ENDPOINTS` + `ALARM_STYLE*` 常量 | `ConnectionController`（连接/重连/回放/`hardware_sim` 子进程管理）、`ExportController`（转发/录像/HTML·ROS·MCAP导出）、`AlarmBarController`（告警条/规则/防区自动起批）；`ReaderThread` 透传 `calib`/`pose`/`world_frame`/`gain`/`stc`/`ftc` |
+| `mainwindow.py` | 编排与双页导航：Page 1「嵌入式雷达上位机」（默认硬件直连就绪）与 Page 2「仿真实验室与拓展中心」切换、`switch_page()`、顶部数据来源徽标与工具栏/停靠区联动 | 继承四个控制器 mixin。**新功能优先放进 `controllers.py` 或 `scene_controller.py`**，别让这里再膨胀 |
+| `controllers.py` | 三个 mixin + `ReaderThread` + `PRESET_ENDPOINTS` + `ALARM_STYLE*` 常量 | `ConnectionController`（连接/重连/回放/`hardware_sim` 子进程管理/看门狗/在线 `.bin` 抓包/事件注入 `send_hardware_sim_command`）、`ExportController`（转发/录像/航迹 CSV·HTML·ROS·MCAP导出）、`AlarmBarController` |
 | `scene_controller.py` | `SceneAndMapController` mixin | 管理场景预设/模拟器热切换（`rotating`/`staring`/`rhi_3d`）、电子战模式直连自启、非模态模拟电子站联动、GIS 底图、陆地掩膜与 AIS 对话框 |
 | `theme.py` | 8 套雷达色板 + 7 套现代 UI 主题 + QSS 卡片/按钮样式 | `PALETTES`（daylight/ocean_teal/ice/aurora/mono/green/amber/cyan）、`THEMES`（light/nordic/dark/graphite/marine_night/tactical/amber_ops）、`is_dark_theme(mode)`、`theme_palette(mode)`、`build_stylesheet(mode, scale)` 用 `@bg@` 占位符替换（**不要用 f-string，QSS 全是花括号**）；`LIGHT_PALETTE_KEYS` 用于浅色/深色主题配对 |
 | `ppi.py` | 环视显示器：LUT 光栅、物理时间常数余晖、True/Relative 双模式尾迹、防区自动起批、载体位姿与轨迹、警戒区、AIS、地图、EBL/VRM、真运动、点击锁定与千点批量 `QLineF` 绘制 | 最复杂的控件。`set_persistence_seconds()`（半衰期秒）、`set_trail_mode()`、`set_auto_acquire_zones()`、`set_carrier_state()`；`_ctable_for()` 把低电平(<26)设**透明**；`zoneDeleteRequested(rule_id)` |
@@ -144,7 +145,8 @@
 | `timeline.py` | 历史会话时间轴拖动回放对话框 `TimelineDialog`（1x/2x/5x 播放与 PPI/告警联动，ROADMAP C3） | 与 `core/storage.py` `tracks_window()` / `events_until()` 配套 |
 | `statsdialog.py` | 统计分析：KPI / 活动量图 / 告警汇总 / 事件检索 | 少于 2 个时间桶要提示"数据太少"，别画成整块色块 |
 | `linkdialog.py` | 连接设置：串口枚举（识别 CH340/CP210x）、BLE 扫描、TCP/UDP、文件回放、Hex/ASCII 原始流窥视 | `测试连接` 走 **QTimer 20ms 非阻塞轮询**，按钮再点即停；`closeEvent` 收尾别把端口留后台 |
-| `linkconsole.py` | **链路与 MCU 协议控制台 Dock**：外部仿真台启停、实时链路遥测（FPS/Rx/Good-Bad）、当前帧 `meta` 语义树、TX 快捷/自定义下行指令、舵机回差 `SweepCalib` 与 `world_frame` 开关 | `LinkConsoleWidget`；严格与底层串口/解包隔离，通过信号与主窗口/控制器通信 |
+| `linkconsole.py` | **链路与 MCU 协议控制台 Dock**：实时链路遥测（FPS/Rx/Good-Bad/Resyncs）、心跳断流看门狗、HEX/ASCII 原始字节流监视、在线 `.bin` 抓包、航迹 CSV 导出、当前帧 `meta` 语义树、TX 下行与 `SweepCalib`/`world_frame` | `LinkConsoleWidget`；严格与底层串口/解包隔离，通过信号与主窗口/控制器通信 |
+| `labworkspace.py` | **Page 2 仿真实验室与拓展中心**：外部多协议真实 Socket 发包台启动（支持 `--realistic` 物理衰落/Swerling/遮挡/多径在线调控与目标/杂波/CRC 故障脉冲注入）、内置数字孪生与未来管线拓展槽 | `LabWorkspaceWidget`；全宽响应式布局，一键接入 Page 1 上位机 |
 | `rulesdialog.py` | 告警规则编辑器 | 与 `alarm.py` 的序列化配套 |
 | `sensorsdialog.py` | 多站布站配置 → `sensors.json` | 朝向/视场写错会让融合整体偏 |
 | `calibrationwizard.py` | 标定向导：采集 → 计算 → 写入 | 对应 `core/calibration.py` |
@@ -174,8 +176,8 @@
 
 | 文件 | 具体职责 |
 |---|---|
-| `check.py` | **提交前必跑**：编译 + 70 组单元测试 + 链路自检 + 9 份录制夹具回归，判据与 CI 一致 |
-| `hardware_sim.py` | **独立外部虚拟硬件与场景发包台**（零 PyQt5）：支持 TCP / UDP / Serial 与 `--replay` 分片回放；覆盖 `ti_mmwave / ld2450 / ld19 / mcu_servo / mcu_car / marine_spoke / asterix_cat048 / adsb_beast / ew_deception` 九协议；内置静态杂波、多目标、小车运动、舵机反向 `backlash`、双站共享时钟 `world_t0` 欺骗假目标注入与下行命令处理 |
+| `check.py` | **提交前必跑**：编译 + 74 组单元测试 + 链路自检 + 9 份录制夹具回归，判据与 CI 一致 |
+| `hardware_sim.py` | **独立外部虚拟硬件与场景发包台**（零 PyQt5）：支持 TCP / UDP / Serial 与 `--replay` 分片回放；覆盖九协议；内置 `--realistic` $R^{-4}$/Swerling/遮挡/多径/雨衰物理内核、动态目标/杂波/CRC 错帧/断流事件注入与下行命令处理 |
 | `eval_sil.py` | **全链路 SIL 真端口闭环考核门禁**：`HardwareSimServer <-> TCP Socket <-> RadarEngineRuntime / FusionEngine` 实测 9 套单站协议与 `ew_deception` 双 TCP 异步外推 + 交叉抗欺骗 OSPA / GOSPA Markdown 汇总 |
 | `eval_tracker.py` | 基于 `core/metrics.py` 对比 `alpha_beta` / `kalman3d` / `imm3d` / 马氏门限的 GOSPA / OSPA 量化基准 |
 | `selftest.py` | 独立的无界面链路自检（含 `validate_frame_meta` 校验） |
@@ -195,7 +197,7 @@
 
 ## `tests/` —— 测试即规格
 
-`tests/test_core.py` 共 **70 组**，不依赖 pytest，直接 `python tests/test_core.py`。
+`tests/test_core.py` 共 **74 组**，不依赖 pytest，直接 `python tests/test_core.py`。
 **不打桩、不 mock**：直接跑真实算法、真实 SQLite 与本地真实 TCP/UDP Socket。
 
 | 组 | 盯的是什么 |
