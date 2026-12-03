@@ -419,6 +419,8 @@ class ConnectionController:
         self.status_left.setText(drv.describe())
         self._log_level("ok", f"已连接 {caps.name} ｜ {endpoint or '虚拟设备'}")
         self.store.record_event("info", "connect", f"连接 {caps.name} {endpoint}")
+        if hasattr(self, "_refresh_link_diagnostics"):
+            self._refresh_link_diagnostics()
 
     def _teardown_reader(self) -> None:
         if self.reader is not None:
@@ -869,6 +871,8 @@ class ConnectionController:
         if drv is None:
             lc.set_watchdog("未连接", "idle")
             lc.set_raw_capture_state(False, 0)
+            if hasattr(self, "_update_source_pill"):
+                self._update_source_pill()
             return
 
         last_mono = float(getattr(self, "_last_frame_mono", 0.0) or 0.0)
@@ -890,6 +894,8 @@ class ConnectionController:
                 lc.set_raw_capture_state(active, nbytes, Path(rec_path).name if rec_path else "")
             if hasattr(tr_obj, "recent_rx_bytes"):
                 lc.update_rx_preview(tr_obj.recent_rx_bytes(48))
+        if hasattr(self, "_update_source_pill"):
+            self._update_source_pill()
 
     # ================================================================== #
 

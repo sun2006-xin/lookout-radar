@@ -5772,6 +5772,81 @@ def test_lab_workspace_widget() -> None:
     ok("Task 3: 仿真实验室工作区组件与事件/物理指令生成验证")
 
 
+def test_two_page_host_and_lab_workflow() -> None:
+    """Task 4: 双页面导航（Page 1 上位机 / Page 2 仿真实验室）与跨页真实仿真闭环。"""
+    import os
+    import socket
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5.QtCore import QSettings
+    from radarscope.ui.mainwindow import MainWindow
+
+    app = _ensure_qt_app()
+    s = QSettings("RadarScope", "Console")
+    prev_drv = s.value("driver", None)
+    s.remove("driver")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = int(probe.getsockname()[1])
+
+    w = MainWindow()
+    w.show()
+    try:
+        app.processEvents()
+        assert w._current_page == 0
+        assert w.src_combo.currentData() == "device", f"首次进入上位机页应默认停留在实测模块: {w.src_combo.currentData()}"
+        assert w.link_console.sim_box.isVisible() is False, "纯上位机页侧栏应隐藏内嵌仿真发射台"
+        assert w.btn_scene.isVisible() is False, "日常上位机页应隐藏场景玩具按钮"
+        assert w.dock_scope.isVisible() is True and w.dock_link.isVisible() is True
+        assert w.dock_near.isVisible() is False
+        assert "实测硬件" in w.lbl_source_pill.text()
+
+        # 切换到 Page 2：全宽展示仿真实验室并隐藏右侧 Dock
+        w.btn_page_lab.click()
+        app.processEvents()
+        assert w._current_page == 1
+        assert w.dock_scope.isVisible() is False and w.dock_link.isVisible() is False
+        assert w.lab_workspace.isVisible() is True
+
+        # 从 Page 2 启动 mcu_servo 外部物理仿真并自动接入上位机
+        idx_mcu = w.lab_workspace.cb_protocol.findData("mcu_servo")
+        assert idx_mcu >= 0
+        w.lab_workspace.cb_protocol.setCurrentIndex(idx_mcu)
+        w.lab_workspace.sp_port.setValue(free_port)
+        w.lab_workspace.sp_rate.setValue(40.0)
+        w.lab_workspace.btn_launch_sim.click()
+        app.processEvents()
+
+        assert w.driver is not None and w.reader is not None, "从实验室启动仿真应自动接入主链路"
+        assert "外部物理仿真" in w.lbl_source_pill.text()
+
+        # 在线注入动态目标与 CRC 错帧脉冲
+        w.lab_workspace.btn_inject_target.click()
+        w.lab_workspace.btn_inject_crc.click()
+        app.processEvents()
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and w._frames < 3:
+            app.processEvents()
+            time.sleep(0.02)
+        assert w._frames >= 3, f"上位机应从外部物理仿真收到实测解析帧: frames={w._frames}"
+
+        # 切回 Page 1 上位机监控页：停靠区恢复显示
+        w.btn_page_host.click()
+        app.processEvents()
+        assert w._current_page == 0
+        assert w.dock_scope.isVisible() is True and w.dock_link.isVisible() is True
+    finally:
+        w.close()
+        app.processEvents()
+        if prev_drv is None:
+            s.remove("driver")
+        else:
+            s.setValue("driver", prev_drv)
+
+    ok("Task 4: Page 1/Page 2 双页面切换与实验室-上位机真实硬件仿真实战闭环")
+
+
 def test_architecture_layer_ast_guard() -> None:
     """全仓 AST 分层门禁：core/ 零 PyQt5，ui/ 零 serial 与 struct.unpack。"""
     import ast
@@ -5857,6 +5932,7 @@ def main() -> int:
                test_realistic_sim_physics_and_event_injection,
                test_host_watchdog_raw_capture_and_export,
                test_lab_workspace_widget,
+               test_two_page_host_and_lab_workflow,
                test_architecture_layer_ast_guard):
         fn()
     print(f"\n全部通过：{PASS} 组")

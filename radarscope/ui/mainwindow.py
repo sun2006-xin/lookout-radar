@@ -14,10 +14,10 @@ import numpy as np
 from PyQt5.QtCore import QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QGuiApplication, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt5.QtWidgets import (
-    QAction, QActionGroup, QApplication, QComboBox, QDialog, QDockWidget,
+    QAction, QActionGroup, QApplication, QButtonGroup, QComboBox, QDialog, QDockWidget,
     QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout,
     QLabel, QDialogButtonBox, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QScrollArea, QShortcut, QSizePolicy, QSplitter, QTabWidget,
+    QScrollArea, QShortcut, QSizePolicy, QSplitter, QStackedWidget, QTabWidget,
     QToolBar, QVBoxLayout, QWidget,
 )
 
@@ -42,6 +42,7 @@ from .bscope import BScopeWidget
 from .calibrationwizard import CalibrationWizard
 from .eventlog import EventLog
 from .history import HistoryPanel
+from .labworkspace import LabWorkspaceWidget
 from .linkconsole import LinkConsoleWidget
 from .linkdialog import LinkDialog
 from .maplayer import MapLayer
@@ -284,7 +285,22 @@ class MainWindow(ConnectionController, ExportController,
         cv.addWidget(self.scene_banner)
         cv.addWidget(self.alarm_bar)
         cv.addWidget(ppi_card, 1)
-        self.setCentralWidget(central)
+        self._host_central = central
+
+        self.lab_workspace = LabWorkspaceWidget(self)
+        self.lab_workspace.launchSimRequested.connect(self._on_lab_sim_launch_requested)
+        self.lab_workspace.stopSimRequested.connect(self._on_sim_stop_requested)
+        self.lab_workspace.simCommandRequested.connect(self.send_hardware_sim_command)
+        self.lab_workspace.scenarioLaunchRequested.connect(self._on_lab_scenario_launch)
+        self.lab_workspace.openToolRequested.connect(self._open_lab_tool)
+        self.lab_workspace.switchToHostRequested.connect(lambda: self.switch_page(0))
+
+        self._page_stack = QStackedWidget()
+        self._page_stack.addWidget(self._host_central)
+        self._page_stack.addWidget(self.lab_workspace)
+        self._current_page = 0
+        self._host_dock_states: dict[QDockWidget, bool] | None = None
+        self.setCentralWidget(self._page_stack)
 
         # 可停靠右侧工作区：默认只显示经典波形与航迹台；电子战与防区操作台按场景按需展开
         self.setDockOptions(QMainWindow.AllowTabbedDocks | QMainWindow.AnimatedDocks)
@@ -366,9 +382,39 @@ class MainWindow(ConnectionController, ExportController,
         for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near):
             dk.topLevelChanged.connect(lambda _f, d=dk: self._on_dock_top_level_changed(d))
 
-        tb = QToolBar()
+        nav_tb = self._new_toolbar("工作模式")
+        nav_tb.setObjectName("navToolbar")
+        self._nav_tb = nav_tb
+        self.btn_page_host = QPushButton("📡 嵌入式雷达上位机")
+        self.btn_page_host.setCheckable(True)
+        self.btn_page_host.setChecked(True)
+        self.btn_page_host.setToolTip("主监控页：真实硬件直连 / RX HEX / 协议语义树 / .bin 原始抓包与 PPI·A显·B显")
+        self.btn_page_lab = QPushButton("🧪 仿真实验室与拓展中心")
+        self.btn_page_lab.setCheckable(True)
+        self.btn_page_lab.setToolTip("仿真页：外部在环硬件发包台 / 物理衰落与故障注入 / 内置数字孪生与未来管线拓展")
+        self._page_btn_grp = QButtonGroup(self)
+        self._page_btn_grp.setExclusive(True)
+        self._page_btn_grp.addButton(self.btn_page_host, 0)
+        self._page_btn_grp.addButton(self.btn_page_lab, 1)
+        self.btn_page_host.clicked.connect(lambda: self.switch_page(0))
+        self.btn_page_lab.clicked.connect(lambda: self.switch_page(1))
+        nav_tb.addWidget(self.btn_page_host)
+        nav_tb.addWidget(self.btn_page_lab)
+
+        nav_spacer = QWidget()
+        nav_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        nav_tb.addWidget(nav_spacer)
+        self.lbl_source_pill = QLabel("⚪ 未连接 · 实测硬件就绪")
+        self.lbl_source_pill.setObjectName("hintLabel")
+        self.lbl_source_pill.setStyleSheet("padding:2px 10px;font-weight:bold;")
+        nav_tb.addWidget(self.lbl_source_pill)
+        self.addToolBarBreak()
+
+        tb = QToolBar("链路连接")
+        tb.setObjectName("connToolbar")
         tb.setMovable(False)
         self.addToolBar(tb)
+        self._tb_conn = tb
 
         # 一级：数据从哪来（模拟 / 实测 / 融合 / 回放）。
         # 刻意按"来源"分，而不是把所有型号堆一个下拉框里 ——
@@ -425,6 +471,8 @@ class MainWindow(ConnectionController, ExportController,
         # 拆成三行：数据 / 显示 / 功能。每行都留得下字，也不用记快捷键。
         self.addToolBarBreak()
         tb = self._new_toolbar("显示")
+        tb.setObjectName("dispToolbar")
+        self._tb_disp = tb
 
         tb.addWidget(QLabel(" 量程 "))
         self.range_spin = QDoubleSpinBox()
@@ -1010,6 +1058,12 @@ class MainWindow(ConnectionController, ExportController,
                 self.src_combo.blockSignals(True)
                 self.src_combo.setCurrentIndex(si)
                 self.src_combo.blockSignals(False)
+        else:
+            si = self.src_combo.findData("device")
+            if si >= 0:
+                self.src_combo.blockSignals(True)
+                self.src_combo.setCurrentIndex(si)
+                self.src_combo.blockSignals(False)
         self._rebuild_driver_combo(keep=did or None)
         sim_mode = str(self.settings.value("sim_mode", "rotating") or "rotating")
         mi = self.mode_combo.findData(sim_mode)
@@ -1029,6 +1083,108 @@ class MainWindow(ConnectionController, ExportController,
         # _restore 会把上次的色板选回去，可能和当前主题不搭（白底配深色色板）。
         # 走一遍主题应用，把样式、标题栏、色板配对准。
         self._apply_theme(self._theme)
+        self.switch_page(0)
+        self._update_source_pill()
+
+    def switch_page(self, index: int) -> None:
+        """在 Page 1（嵌入式雷达上位机）与 Page 2（仿真实验室与拓展中心）之间切换。"""
+        idx = 0 if int(index) == 0 else 1
+        docks = (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near)
+        if idx == 1:
+            if self._current_page == 0:
+                self._host_dock_states = {dk: bool(dk.isVisible()) for dk in docks}
+            self._current_page = 1
+            self._page_stack.setCurrentIndex(1)
+            self.btn_page_lab.setChecked(True)
+            for tb in (getattr(self, "_tb_conn", None), getattr(self, "_tb_disp", None)):
+                if tb is not None:
+                    tb.setVisible(False)
+            for dk in docks:
+                dk.hide()
+        else:
+            self._current_page = 0
+            self._page_stack.setCurrentIndex(0)
+            self.btn_page_host.setChecked(True)
+            for tb in (getattr(self, "_tb_conn", None), getattr(self, "_tb_disp", None)):
+                if tb is not None:
+                    tb.setVisible(True)
+            saved = self._host_dock_states
+            if saved is not None:
+                for dk, vis in saved.items():
+                    dk.setVisible(bool(vis))
+            else:
+                self.dock_link.show()
+                self.dock_scope.show()
+                self.dock_near.hide()
+            self.dock_scope.raise_()
+            if hasattr(self, "link_console"):
+                self.link_console.set_sim_section_visible(False)
+            if hasattr(self, "btn_scene"):
+                self.btn_scene.setVisible(bool(self.sim_station.active()))
+        self._update_source_pill()
+
+    def _update_source_pill(self) -> None:
+        """诚实更新顶部数据来源徽标，严禁将外部/内置仿真误标为实测硬件。"""
+        pill = getattr(self, "lbl_source_pill", None)
+        if pill is None:
+            return
+        drv = getattr(self, "driver", None)
+        hw_ep = str(getattr(self, "_hw_sim_endpoint", "") or "")
+        ep = self.endpoint_combo.currentText().strip() if hasattr(self, "endpoint_combo") else ""
+        if drv is None:
+            if hw_ep:
+                pill.setText(f"🟡 外部仿真台待接入 · {hw_ep}")
+            else:
+                pill.setText("⚪ 未连接 · 实测硬件就绪")
+            return
+        name = getattr(getattr(self, "caps", None), "name", "") or getattr(drv, "label", "") or getattr(drv, "id", "设备")
+        if hw_ep and ep == hw_ep:
+            pill.setText(f"🧪 外部物理仿真 · {name} @ {ep}")
+        elif bool(getattr(drv, "simulated", False)):
+            pill.setText(f"🎭 内置数字孪生 · {name}")
+        elif ep.lower().startswith("file://") or ep.lower().endswith((".bin", ".rad")):
+            pill.setText(f"📼 离线录包回放 · {name}")
+        else:
+            pill.setText(f"🟢 真实硬件直连 · {name}")
+
+    def _on_lab_sim_launch_requested(self, proto: str, port: int, opts: dict) -> None:
+        """从 Page 2 仿真实验室一键启动外部高保真硬件发包台并接入主链路。"""
+        self._on_sim_launch_requested(proto, port, **(opts or {}))
+        ep = str(getattr(self, "_hw_sim_endpoint", "") or "")
+        if not ep:
+            return
+        if self.driver is not None:
+            self._disconnect("切换外部仿真链路")
+        self._connect(silent=True)
+        if self.driver is not None:
+            self.lab_workspace.set_sim_status(
+                f"✅ 已启动并接入主链路 · {proto} @ {ep}（可切回上位机页查看）",
+                running=True,
+            )
+        self._update_source_pill()
+
+    def _on_lab_scenario_launch(self, drv_id: str, sc_id: str) -> None:
+        """从 Page 2 启动内置数字孪生/多站沙盘并切换回 Page 1 显控。"""
+        want_src = "fusion" if drv_id == "multi_demo" else "sim"
+        si = self.src_combo.findData(want_src)
+        if si >= 0:
+            self.src_combo.setCurrentIndex(si)
+        di = self.drv_combo.findData(drv_id)
+        if di >= 0:
+            self.drv_combo.setCurrentIndex(di)
+        self._apply_scenario(sc_id)
+        self.switch_page(0)
+
+    def _open_lab_tool(self, tool_key: str) -> None:
+        """打开 Page 2 指向的专项工具/面板。"""
+        if tool_key == "ew":
+            self.switch_page(0)
+            self.dock_ew.show()
+            self.dock_ew.raise_()
+        elif tool_key == "proto_wizard":
+            self._open_proto_wizard()
+        elif tool_key == "mission_compare":
+            self._open_mission_compare()
 
     def _save(self) -> None:
         self.settings.setValue("geometry", self.saveGeometry())
@@ -2250,6 +2406,8 @@ class MainWindow(ConnectionController, ExportController,
             "  航迹和告警自动写入 data/radarscope.db（SQLite）")
 
     def closeEvent(self, ev) -> None:
+        if getattr(self, "_current_page", 0) == 1 and hasattr(self, "switch_page"):
+            self.switch_page(0)
         self._save()
         if hasattr(self, "_watchdog_timer"):
             self._watchdog_timer.stop()
