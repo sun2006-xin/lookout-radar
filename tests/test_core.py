@@ -5952,6 +5952,104 @@ def test_wheel_guard_and_scroll_forwarding() -> None:
     ok("Task 5: 全局鼠标滚轮防误触保护与面板透传验证")
 
 
+def test_stage_b4_coherent_dsp_and_raw_adc() -> None:
+    """B4 全链路测试：相干 I/Q 合成 -> MTI/1D-Range/2D-Doppler/3D-Angle FFT -> DCA1000 UDP -> Lab FFT 实验室。"""
+    import math
+    import os
+    import socket
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from radarscope.core.dsp import FmcwConfig, iq_cube_to_int16, process_iq_cube, synthesize_iq_cube
+    from radarscope.core.model import Target, validate_frame_meta
+    from radarscope.core.wire_encoders import encode_dca1000_udp_packets
+    from radarscope.drivers.rawadc import RawAdcDriver
+    from radarscope.ui.labworkspace import LabWorkspaceWidget
+    from tools.hardware_sim import HardwareSimServer
+
+    # 1. 相干物理真值 + MTI 静杂波对消 + Range/Doppler/Angle + Capon 解析精度验证
+    truth = [
+        Target(x=2.2, y=7.0, vx=0.5, vy=3.2, snr=0.95),
+        Target(x=-2.8, y=12.5, vx=-0.4, vy=-2.5, snr=0.90),
+    ]
+    cfg_fft = FmcwConfig(n_rx=4, n_chirp=32, n_adc=64, window="hann", mti_cancel=True, angle_method="fft")
+    cube = synthesize_iq_cube(cfg_fft, truth, snr_noise=0.02, clutter_amp=0.8)
+    fr_fft = process_iq_cube(cube, cfg_fft, timestamp=1.0)
+    assert fr_fft.rd is not None and fr_fft.rd.shape == (32, 64)
+    assert fr_fft.scan is not None and fr_fft.scan.shape[1] == 64
+    assert not validate_frame_meta(fr_fft)
+    assert len(fr_fft.targets) >= 2
+    for gt in truth:
+        best = min(fr_fft.targets, key=lambda d: math.hypot(d.x - gt.x, d.y - gt.y))
+        err_r = abs(best.rng - gt.rng)
+        err_az = abs(best.az_deg - gt.az_deg)
+        assert err_r < cfg_fft.range_res_m, f"B4 Range 误差超限: {err_r:.3f}m >= {cfg_fft.range_res_m:.3f}m"
+        assert err_az < 4.5, f"B4 Angle-FFT 误差超限: {err_az:.2f}°"
+
+    cfg_cap = FmcwConfig(n_rx=4, n_chirp=32, n_adc=64, window="blackman", mti_cancel=True, angle_method="capon")
+    fr_cap = process_iq_cube(cube, cfg_cap, timestamp=1.1)
+    assert len(fr_cap.targets) >= 2
+    for gt in truth:
+        best = min(fr_cap.targets, key=lambda d: math.hypot(d.x - gt.x, d.y - gt.y))
+        assert abs(best.az_deg - gt.az_deg) < 4.5, "B4 Capon MVDR 测角应精确还原方位"
+
+    # 2. 原生 DCA1000 10B UDP 头分片真实 Socket 收发验证
+    iq_bytes = iq_cube_to_int16(cube)
+    udp_pkts = encode_dca1000_udp_packets(iq_bytes, mtu_payload=1456)
+    assert len(udp_pkts) > 10 and all(len(p) <= 1466 for p in udp_pkts)
+    drv_udp = RawAdcDriver()
+    drv_udp.open(endpoint="udp://127.0.0.1:0", n_rx=4, n_chirp=32, n_adc=64)
+    try:
+        bound_port = drv_udp._t._sock.getsockname()[1]
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            for p in udp_pkts:
+                tx.sendto(p, ("127.0.0.1", bound_port))
+        finally:
+            tx.close()
+        got_udp = None
+        dl_u = time.monotonic() + 1.5
+        while time.monotonic() < dl_u and got_udp is None:
+            got_udp = drv_udp.read()
+        assert got_udp is not None and got_udp.rd is not None and len(got_udp.targets) >= 2
+    finally:
+        drv_udp.close()
+
+    # 3. HardwareSimServer raw_adc TCP 协议闭环
+    srv = HardwareSimServer(protocol="raw_adc", transport="tcp", host="127.0.0.1", port=0, rate_hz=20.0)
+    srv.start()
+    drv_tcp = RawAdcDriver()
+    try:
+        drv_tcp.open(endpoint=f"tcp://127.0.0.1:{srv.bound_port}")
+        got_tcp = None
+        dl_t = time.monotonic() + 2.0
+        while time.monotonic() < dl_t and got_tcp is None:
+            got_tcp = drv_tcp.read()
+            time.sleep(0.01)
+        assert got_tcp is not None and len(got_tcp.targets) >= 2 and got_tcp.rd is not None
+    finally:
+        drv_tcp.close()
+        srv.stop()
+
+    # 4. Page 2 B4 FMCW ADC -> FFT 实验室集成验证
+    app = _ensure_qt_app()
+    lab = LabWorkspaceWidget()
+    lab.show()
+    lab.btn_enter_dsp_lab.click()
+    app.processEvents()
+    assert lab._sim_drv_id == "raw_adc_lab"
+    assert lab.btn_sim_toggle.isChecked() is True
+    assert lab.sim_view_tabs.currentWidget() is lab.sim_rd
+    idx_cap = lab.cb_dsp_angle.findData("capon")
+    if idx_cap >= 0:
+        lab.cb_dsp_angle.setCurrentIndex(idx_cap)
+    fr_lab = lab._step_simulation()
+    assert fr_lab is not None and fr_lab.rd is not None and lab.sim_ppi._has_drawn_frame is True
+    lab.shutdown()
+    lab.close()
+    app.processEvents()
+
+    ok("Stage B4: 相干 ADC->Range/Doppler/Angle FFT、DCA1000 UDP 分片与 Page 2 DSP 实验室验证")
+
+
 def test_architecture_layer_ast_guard() -> None:
     """全仓 AST 分层门禁：core/ 零 PyQt5，ui/ 零 serial 与 struct.unpack。"""
     import ast
@@ -6039,6 +6137,7 @@ def main() -> int:
                test_lab_workspace_widget,
                test_two_page_host_and_lab_workflow,
                test_wheel_guard_and_scroll_forwarding,
+               test_stage_b4_coherent_dsp_and_raw_adc,
                test_architecture_layer_ast_guard):
         fn()
     print(f"\n全部通过：{PASS} 组")

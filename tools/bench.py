@@ -114,6 +114,25 @@ def bench_tracker() -> list[tuple[str, float]]:
     return [("航迹关联+滤波（8 目标）", timeit(step, 200))]
 
 
+def bench_dsp() -> list[tuple[str, float]]:
+    """阶段 B4：相干 FMCW ADC -> 2D-FFT + Angle-FFT / Capon 单帧耗时（<20ms 门禁）。"""
+    from radarscope.core.dsp import FmcwConfig, process_iq_cube, synthesize_iq_cube
+
+    targets = [
+        Target(x=2.1, y=6.2, vx=0.35, vy=1.4, snr=0.92),
+        Target(x=-3.0, y=10.4, vx=-0.25, vy=-2.1, snr=0.88),
+        Target(x=1.6, y=14.5, vx=0.15, vy=2.6, snr=0.86),
+    ]
+    cfg_s = FmcwConfig(n_rx=4, n_chirp=32, n_adc=64, angle_method="fft")
+    cube_s = synthesize_iq_cube(cfg_s, targets)
+    cfg_cap = FmcwConfig(n_rx=4, n_chirp=64, n_adc=128, angle_method="capon")
+    cube_cap = synthesize_iq_cube(cfg_cap, targets)
+    return [
+        ("相干 DSP 1D/2D/Angle FFT (4×32×64)", timeit(lambda: process_iq_cube(cube_s, cfg_s), 50)),
+        ("相干 DSP FFT+Capon MVDR (4×64×128)", timeit(lambda: process_iq_cube(cube_cap, cfg_cap), 30)),
+    ]
+
+
 def bench_ppi_math() -> list[tuple[str, float]]:
     """PPI 渲染里纯 numpy 的部分（不含 Qt 绘制）。
 
@@ -271,7 +290,7 @@ def main() -> int:
         print(f"| `{did}` | {label} | {ms:.1f} | {n} |")
     print()
 
-    rows = bench_pipeline() + bench_tracker() + bench_ppi_math() + bench_storage()
+    rows = bench_pipeline() + bench_tracker() + bench_dsp() + bench_ppi_math() + bench_storage()
     print("## 每帧固定开销\n")
     print("| 环节 | 中位耗时(ms) |")
     print("|---|---:|")

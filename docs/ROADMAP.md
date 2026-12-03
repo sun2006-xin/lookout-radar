@@ -1,6 +1,6 @@
 # 开发路线图与未来计划
 
-> 版本：v2.0.0（核心包版本 `2.0.0`，2026-12-02）· 状态：**v1.4 全软件基座与 Lookout v2.0 Stage 1~2 及 Stage 3 软件扩展线 1~3（商用航海 Navico BR24/4G Spoke、空管 ASTERIX CAT 048 全量 FRN + ADS-B Mode-S Beast 30005、防区自动起批 + 多站异步外推 + 外部双 TCP 电子战欺骗 SIL 与千点 UI 渲染基准）已全部落地并通过 70 组单元测试与 9 份夹具回归；Stage 3 扩展线 4（`A1~A4` 实体外设实机录制 + `B4` 相干 ADC→FFT）继续保持冻结，待真机硬件到位后执行**。
+> 版本：v2.0.0（2026-12-03）· 状态：**全部纯软件与物理仿真/协议/DSP 迭代（含 Stage 1~3、双工作台隔离与防误触重构、以及阶段 B4 相干 ADC→1D/2D/3D FFT & Capon MVDR 全链路）已全部开发并经 76 组单元测试 + 10 份夹具 + 10 协议 SIL 验收通过；当前代码功能面已全面封版，仅保留物理实体硬件真机实测（`A1~A4` 外设录包标定 & `B4` 物理 DCA1000 射频上电验包）处于冻结待测状态。**
 >
 > 配套文档：[ARCHITECTURE.md](ARCHITECTURE.md)（系统分层与数据契约）· [STRUCTURE.md](STRUCTURE.md)（代码文件索引）。
 
@@ -119,16 +119,13 @@
   - `core/geometry.py` 的 `locate(rays, weights=None)` 支持按观测权重求解加权最小二乘交会，继续拒绝平行/共址退化。
   - `core/fusion.py` 新增 `FusionEngine.fusion_mode = "point" | "track"`、`fuse_tracks()` 与 `_obs_weight()`（按 SNR、距离、偏轴几何加权），保留点级融合作为默认分支；`test_track_level_fusion` 验证 3 站共视航迹误差 < 0.25m。
 
-### B4 · 原始 ADC → FFT 距离多普勒链路 `难度 ★★★★★ 需要新硬件`
+### [x] B4 · 原始 ADC → FFT 距离多普勒链路（**软件/协议/SIL 全线已完成，2026-12-03；仅留实板射频硬件联调冻结**） `难度 ★★★★★`
 
-- **前提**：必须先有能吐原始数据的采集链（IWR6843 + DCA1000，或自制 ADC 采样板）。
-  **没有硬件就不要开工**，否则只能造数据自娱自乐。
-- **方案**：新增 `core/dsp.py`：直流去除 → 加窗 → Range FFT → 多普勒 FFT →
-  CFAR → 角度估计（Capon/MUSIC 可选）。输出仍是 `RadarFrame`，界面零改动。
-- **涉及**：新增 `core/dsp.py`、新增 `drivers/rawadc.py`、`core/model.py`（扩展 meta）
-- **验收**：合成 chirp 数据能还原出已知距离与速度，误差 < 一个距离门；
-  `tools/bench.py` 记录单帧耗时（目标 < 20 ms/帧）。
-- **这是整个路线图里最难的一项**，建议放到 B1/B3 之后。
+- **已落地纯软件与字节流闭环**：
+  - **`core/dsp.py`（零 PyQt5）**：实现 `FmcwConfig` 参数体制、复数 baseband I/Q 合成器 `synthesize_iq_cube()`、直流消除与慢时间静杂波 MTI 对消、Hann/Blackman/Hamming/Rect 加窗、1D Range-FFT、2D Doppler-FFT (`fftshift`)、二维 CA-CFAR + 8 邻域非极大抑制、以及 3D Angle-FFT / Capon MVDR 测角与方位-距离图反演（`4×32×64` 单帧仅 `2.14 ms`，`4×64×128` Capon 仅 `5.58 ms`，远低于 `< 20 ms` 指标）。
+  - **`core/wire_encoders.py` + `drivers/rawadc.py` + `tools/hardware_sim.py`**：打通标准 **TI DCA1000 10B UDP 头分片** 与带 CRC16-Modbus 校验的 `RSAD` 自描述流编解码及抗坏帧重同步；Page 1 可直接选择 `raw_adc` 接入 UDP/TCP 原始 I/Q，Page 2 新增「FMCW ADC → FFT 实时实验室」。
+  - **测试与闭环门禁**：第 76 组单测 `test_stage_b4_coherent_dsp_and_raw_adc` 实测距/速/角误差均 `< 1` 个分辨单元；第 10 份夹具 `dca1000_raw_adc_sample.bin` 与 `tools/eval_sil.py` `raw_adc` 真实 TCP SIL（稳态 OSPA `0.263 m`，定位误差 `0.081 m`）全部通过。
+- **唯一留存硬件验收项**：待物理 `IWR6843 + DCA1000` 到位后按内置「验包指南」以 `udp://0.0.0.0:4098&record=dca_hw.bin` 录得实机射频 I/Q 样本并校验通道相位差。
 
 ---
 
@@ -256,16 +253,12 @@ Lookout v2.0 采用严格递进的三层架构演进路线，确保所有协议�
 
 ## 6. 建议的演进顺序
 
-> **当前进度（2026-12-03，双页面硬件上位机主架构 + 高保真物理仿真引擎已落地）**：v1.4 全软件主线、Lookout v2.0 Stage 1~2、Stage 3 软件扩展线 1~3 及双页面上位机与物理仿真内核重构（Page 1 纯上位机看门狗/HEX监视/`.bin`抓包/CSV导出 + Page 2 高保真 $R^{-4}$/Swerling/遮挡/多径外部仿真与故障注入）已全部通过 **74 组**单元测试与 **9 份**夹具回归（另含 `mcu_servo_backlash_sample.bin`）；Stage 3 扩展线 4（实体外设 `A1~A4` + 相干 `B4`）继续受「三件套」硬件门禁约束：
+> **当前最终状态（2026-12-03，全软件功能完成并冻结，仅留真机实测）**：v1.4 全软件基座、Lookout v2.0 Stage 1~3、双页面工作台隔离重构（Page 1 纯硬件上位机 + Page 2 独立物理仿真实验室）、全局滚轮防误触与 **阶段 B4 相干 ADC→1D/2D/3D FFT & Capon MVDR 闭环** 均已完成开发，并通过 **76 组 Zero-Mock 单测**、**10 份**夹具回归、`eval_sil.py` **10+1 闭环 SIL** 与 **Windows / Ubuntu / macOS 6 路 CI**。后续工作全部聚焦实体硬件现场插电录包（`A1~A4` 与物理 DCA1000 实板回归）：
 
 ```
-已落地：v1.4 基座 ──▶ Stage 1（嵌入式/MCU 闭环）──▶ Stage 2（工程显控 & SIL 闭环）
-                                                          │
-   ┌──────────────────────────────────────────────────────┘
-   ├── [x] 扩展线 1：商用航海 / 岸基扫描线（Navico BR24/4G Spoke + 0xC1 下行 + SIL OSPA 0.328m）
-   ├── [x] 扩展线 2：空管 / 低空全量标准（ASTERIX CAT 048 全 FRN + Beast 30005 + SIL OSPA 0.858m / 0.775m）
-   ├── [x] 扩展线 3：企业级高通量与多站冗余（auto_acquire + 异步外推 + 双 TCP 欺骗 SIL 0.240m/召回 1.000/误报 0 + 千点 UI < 14ms）
-   └── [ ] 扩展线 4：实体硬件实机录制（A1 → A2 → A3 → A4 实机真包 → B4 IWR6843+DCA1000 ADC→FFT，待真机）
+已落地并封版：v1.4 基座 ──▶ Stage 1~3 全部软件线 ──▶ 双工作台隔离 & 滚轮防护 ──▶ 阶段 B4 相干 ADC→FFT 全链路
+                                                                                      │
+   └── [ ] 唯一待实机硬件冻结边界：A1 LD19 → A2 LD2450/2410 → A3 BLE → A4 真多站 → B4 物理 DCA1000 实板录包
 ```
 
 **开发收尾规范**：

@@ -463,6 +463,7 @@ QTextEdit { background: @surface@; color: @text@;
     selection-background-color: @accent_soft@; }
 QTabWidget::pane { border: 1px solid @border@; background: @surface@;
     border-radius: 10px; top: -1px; }
+QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }
 QTabBar::tab { background: transparent; color: @muted@; padding: 7px 16px;
     border: none; border-bottom: 2px solid transparent; font-size: 12px; font-weight: normal; }
 QTabBar::tab:selected { color: @accent@; border-bottom: 2px solid @accent@; font-weight: normal; }

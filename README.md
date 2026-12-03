@@ -13,9 +13,9 @@
 支持 **30 个注册驱动 / 20 套实测硬件协议 · 24G/77G 毫米波 · 2D/3D 激光雷达 · 超声波 · NMEA/Navico 航海雷达 · ASTERIX/ADS-B · 零代码协议适配**。<br>
 软件采用严格的 **「上位机归上位机，仿真归仿真」双工作台架构**：Page 1 专注真实嵌入式雷达串口/网口/BLE 高可靠接入、字节流窥视、`.bin` 抓包与标定；Page 2 自带独立数字孪生雷达显控与真实物理传播实验室（`R⁻⁴`、Swerling 0~4、射线遮挡、二跳多径、降雨衰减、电子战对抗与外部 Socket HIL 发包），互不干扰、不自动自跑。
 
-| 日常纯净显控（浅色专业主题） | 低空无人机 3D RHI / IMM 防护（深色战术） | 电子战抗干扰与烧穿演练（停靠控制台） |
+| Page 1 纯净硬件上位机（浅色） | Page 2 仿真与电子战演练（深色） | Page 2 阶段 B4 相干 ADC→FFT 实验室 |
 | :---: | :---: | :---: |
-| ![日常纯净显控](docs/screenshot-v1.3-daily.png) | ![低空无人机 3D 战术模式](docs/screenshot-v1.3-dark.png) | ![电子战对抗演练](docs/screenshot-v1.3-ew.png) |
+| ![Page 1 纯净硬件上位机](docs/screenshot-v2-host.png) | ![Page 2 电子战与物理仿真](docs/screenshot-v2-sim.png) | ![Page 2 相干 ADC->FFT 实验室](docs/screenshot-v2-dsp.png) |
 
 <br>
 
@@ -160,7 +160,7 @@ dist\Lookout\Lookout.exe --selftest
 |---|---|---|
 | 内置合成模拟器 & 模拟电子站 | 扇区 / 全向 / 3D RHI | 旋转/凝视/3D 俯仰三模，支持增益 / STC / FTC 下行控制演示 |
 | 相控阵 / 脉冲多普勒仿真 (`sim_aesa`) | RD + PPI | 9 目标 + 距离多普勒热图 + IFF + 威胁分级 |
-| TI **IWR6843 / AWR1843 / AWR2944** (`ti_mmwave`) | RD + 3D | 标准 40B Header + UART TLV（Type 1/2/7/1010/1011/1012/1020）+ 双向指令 |
+| TI **IWR6843 / AWR1843 / DCA1000** (`ti_mmwave` / `raw_adc`) | RD + 3D / 相干 FFT | 标准 40B UART TLV（1/2/7/1010..1020）+ **DCA1000 10B UDP 原始 ADC / `RSAD` I/Q 相干 FFT 链路（B4）** |
 | 海凌科 **LD2450 / LD2410** | 毫米波 | 24G 存在感应（9 距离门）与三目标跟踪，支持连帧突发缓冲与径向速度矢量投影 |
 | 乐动 **LD19 / LD06 / D500** | 激光雷达 | 360° 旋转扫描（默认 230400 bps），CRC 校验 + 碎片重同步 |
 | **HC-SR04 + 舵机** & MCU `AA 55` 协议 | 超声波 / 极坐标 | 180° 机械扫描文本协议（`firmware/hc_sr04_servo.ino`）与 `mcu_servo` / `mcu_car` 舵机回差/载体稳态 |
@@ -237,24 +237,23 @@ def setup(api):
 
 ### 自动化测试与 CI
 
-项目内置 **75 组不打桩（Zero-Mock）核心测试**，直接运行真实信号检测、跟踪、SQLite 持久化、离线任务对比、双 TCP 异步抗欺骗 SIL、全局滚轮防误触、全仓 AST 分层门禁与录制夹具回归：
+项目内置 **76 组不打桩（Zero-Mock）核心测试**，直接运行真实信号检测、相干 B4 DSP FFT/Capon、跟踪、SQLite 持久化、离线任务对比、双 TCP 异步抗欺骗 SIL、全局滚轮防误触、全仓 AST 分层门禁与 **10 份**录制夹具回归：
 
 ```bat
-.venv\Scripts\python.exe tests\test_core.py   :: 75 组单元测试
-.venv\Scripts\python.exe tools\check.py       :: 编译 + 75 组单元测试 + 链路自检 + 9 份夹具回归
-.venv\Scripts\python.exe tools\eval_sil.py    :: 9 协议全链路 TCP SIL + 双 TCP 异步欺骗闭环考核
-.venv\Scripts\python.exe tools\bench.py       :: 算法固定开销与 2000 目标千点 UI 渲染基准
+.venv\Scripts\python.exe tests\test_core.py   :: 76 组单元测试
+.venv\Scripts\python.exe tools\check.py       :: 编译 + 76 组单元测试 + 链路自检 + 10 份夹具回归
+.venv\Scripts\python.exe tools\eval_sil.py    :: 10 协议全链路 TCP SIL + 双 TCP 异步欺骗闭环考核
+.venv\Scripts\python.exe tools\bench.py       :: 算法与相干 FFT 开销（4×32×64 仅 2.1ms）及 2000 目标千点渲染基准
 ```
 
 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 **`Windows / Ubuntu / macOS` × Python `3.11 / 3.12`**（无头 `QT_QPA_PLATFORM=offscreen`）持续执行全量验证。
 
-### 已知边界与后续计划
+### 已落地功能与冻结边界（仅留物理硬件实测）
 
-- [x] **软件生态与显控全线完善**：7 套 UI 主题、工程级 B 显 / dBFS A 显 / PPI 物理余晖与千点批量渲染（2000 目标 + 360×256 矩阵实测 PPI `13.35 ms` / BScope `11.81 ms`）、3D RHI 剖面
-- [x] **深水区跟踪与检测**：CA/GO/OS-CFAR、静态杂波背景图、陆地掩膜、防区 `auto_acquire` 单帧强起批、GNN 匈牙利匹配、3D Kalman/IMM、多站异步外推与外部双 TCP 交叉抗欺骗 SIL（误差 `0.285 m`、欺骗召回 `1.000`、精准率 `1.000`、误报 `0`）
-- [x] **跨行业标准协议与外部 SIL 闭环**：Navico BR24/4G Spoke（SIL 稳态 OSPA `0.326 m`）、ASTERIX CAT 048 全量 FRN（`0.903 m`）、ADS-B Beast 30005（`0.783 m`）、离线 `.mbtiles` 海图、AIS + NMEA 本船定位、ROS 2 `.mcap` 与一体化任务包录制
-- [ ] **阶段 A（`A1~A4`）实机现场联调**：目前 LD19/LD06、LD2450/LD2410、BLE 与多站组网均通过录制夹具、传输层加固与外部 SIL 回归，仍待对应实体硬件到位后执行现场实测标定
-- [ ] **阶段 B4 原始 ADC → FFT 处理链**：待接入 IWR6843 + DCA1000 等相参原始中频采样硬件后展开
+- [x] **双工作台架构与防误触加固**：Page 1 纯硬件上位机（5s 看门狗/HEX-ASCII/在线 `.bin` 抓包/CSV 导出/`验包指南`）与 Page 2 独立仿真工作台（默认待机不自跑 + 全局滚轮防跳数保护 + `Ctrl+滚轮` 细调）
+- [x] **深水区跟踪、电子战与相干 DSP（阶段 B4 软件线完结）**：CA/GO/OS-CFAR、ClutterMap/LandMask、GNN 3D Kalman/IMM、双 TCP 欺骗 SIL（误差 `0.259 m`、召回/精准率 `1.000`）；新增 **`core/dsp.py` + `drivers/rawadc.py`** 打通 1D Range / 2D Doppler / 3D Angle-FFT 与 Capon MVDR（SIL OSPA `0.263 m`，`4×32×64` 仅 `2.14 ms/帧`）与 Page 2 实时 FFT 实验室
+- [x] **跨行业标准协议与外部 SIL 闭环**：Navico Spoke（`0.318 m`）、ASTERIX CAT 048 全 FRN（`0.904 m`）、ADS-B Beast（`0.800 m`）、10 份含 `dca1000_raw_adc_sample.bin` 录制夹具回归全过
+- [ ] **物理硬件实机验收（当前唯一冻结待实测边界）**：`A1~A4`（LD19/LD06、LD2450/LD2410、BLE `bleak`、≥2 台真机多站组网）与 `B4 实板`（物理 TI IWR6843 + DCA1000 上电 LVDS/UDP 实包录帧标定），均待实体板卡到位后用内置「验包指南」按 `&record=` 录包回归解冻
 - **已知小边界**：联网 GIS 栅格瓦片在室外 `>= 30 m` 量程可见街道与岸线，IP 自动定位为城市级精度；`STC/FTC` 下行参数控制目前仅内置模拟器完整响应；AIS 聚焦位置报告（消息类型 1/2/3/18/19）。
 
 ---

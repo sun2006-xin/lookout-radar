@@ -13,14 +13,16 @@ import time
 from typing import Any
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
     QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea,
-    QSizePolicy, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QShortcut, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..core import pipeline
 from ..core.driver import available_drivers
+from ..core.dsp import FmcwConfig, process_iq_cube, synthesize_iq_cube
 from ..core.model import Capabilities, RadarFrame, Target
 from ..core.sim_physics import RealisticPhysicsConfig, apply_realistic_physics_to_frame
 from ..core.sim_targets import ElectronicStation, SCENARIO_PROFILES
@@ -43,6 +45,7 @@ _TWIN_DRIVERS: tuple[tuple[str, str], ...] = (
     ("sim_air_aesa", "数字孪生 · 机载 X 波段 AESA (3D+RD)"),
     ("sim_aesa", "模拟器 · 相控阵 / 脉冲多普勒 (AESA)"),
     ("multi_demo", "多站协同融合 · 6×60° 全向演示"),
+    ("raw_adc_lab", "相干中频 FMCW ADC → 1D/2D/3D FFT 实验室"),
 )
 
 _SCENARIO_CHOICES: tuple[tuple[str, str, str, str], ...] = (
@@ -64,6 +67,7 @@ _LAB_PROTOCOLS: tuple[tuple[str, str], ...] = (
     ("asterix_cat048", "空管 ASTERIX CAT048 二进制块"),
     ("adsb_beast", "ADS-B Mode-S Beast (TCP 30005)"),
     ("ew_deception", "双站电子战 DRFM 欺骗仿真流"),
+    ("raw_adc", "原始 ADC / DCA1000 相干 I/Q (1D/2D FFT)"),
 )
 
 
@@ -84,6 +88,8 @@ class LabWorkspaceWidget(QWidget):
         self._tracker = Tracker()
         self._clutter = pipeline.ClutterMap()
         self._physics_cfg = RealisticPhysicsConfig(enabled=True, swerling_case=1, rain_mmh=0.0, noise_level=0.08)
+        self._dsp_cfg = FmcwConfig()
+        self._dsp_targets: list[Target] = []
         self._walls: list[tuple[float, float, float, float]] = []
         self._cfar_mode = "auto"
 
@@ -167,6 +173,10 @@ class LabWorkspaceWidget(QWidget):
         self.btn_sim_toggle.clicked.connect(self._on_toggle_sim)
         ctrl_lay.addWidget(self.btn_sim_toggle)
 
+        self._space_sc = QShortcut(QKeySequence(Qt.Key_Space), self)
+        self._space_sc.setContext(Qt.WidgetWithChildrenShortcut)
+        self._space_sc.activated.connect(self.btn_sim_toggle.click)
+
         root.addWidget(ctrl_card)
 
         # ---- 2. 左右分栏工作区（左侧专属雷达显示 | 右侧 3 页签实验室台） ----
@@ -233,6 +243,9 @@ class LabWorkspaceWidget(QWidget):
         sc.setWidgetResizable(True)
         sc.setFrameShape(QFrame.NoFrame)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        inner.setAutoFillBackground(False)
+        if sc.viewport() is not None:
+            sc.viewport().setAutoFillBackground(False)
         sc.setWidget(inner)
         return sc
 
@@ -506,24 +519,51 @@ class LabWorkspaceWidget(QWidget):
         fg.setColumnStretch(3, 1)
         v.addWidget(fault_box)
 
-        exp_box = QGroupBox("调试工具与未来模块拓展槽")
+        dsp_box = QGroupBox("相干 FMCW 中频 ADC → 1D/2D/3D FFT 实验室 (B4)")
+        dg = QGridLayout(dsp_box)
+        dg.setContentsMargins(10, 14, 10, 10)
+        dg.setSpacing(6)
+        self.cb_dsp_window = QComboBox()
+        for wk, wl in (("hann", "Hann 汉宁窗"), ("blackman", "Blackman 布莱克曼窗"), ("hamming", "Hamming 汉明窗"), ("rect", "Rectangular 矩形窗")):
+            self.cb_dsp_window.addItem(wl, wk)
+        self.cb_dsp_window.currentIndexChanged.connect(self._sync_dsp_config)
+
+        self.cb_dsp_angle = QComboBox()
+        self.cb_dsp_angle.addItem("3D Angle-FFT 波束", "fft")
+        self.cb_dsp_angle.addItem("Capon MVDR 超分辨测角", "capon")
+        self.cb_dsp_angle.currentIndexChanged.connect(self._sync_dsp_config)
+
+        self.chk_dsp_mti = QCheckBox("静态杂波 MTI 对消")
+        self.chk_dsp_mti.setChecked(True)
+        self.chk_dsp_mti.toggled.connect(self._sync_dsp_config)
+
+        self.btn_enter_dsp_lab = QPushButton("进入 FMCW ADC → FFT 实时实验室")
+        self.btn_enter_dsp_lab.setObjectName("primaryBtn")
+        self.btn_enter_dsp_lab.clicked.connect(self._enter_dsp_lab)
+
+        dg.addWidget(QLabel("FFT 窗函数"), 0, 0)
+        dg.addWidget(self.cb_dsp_window, 0, 1)
+        dg.addWidget(QLabel("空域测角"), 1, 0)
+        dg.addWidget(self.cb_dsp_angle, 1, 1)
+        dg.addWidget(self.chk_dsp_mti, 2, 0, 1, 2)
+        dg.addWidget(self.btn_enter_dsp_lab, 3, 0, 1, 2)
+        dg.setColumnStretch(1, 1)
+        v.addWidget(dsp_box)
+
+        exp_box = QGroupBox("快捷实验工具与扩展入口")
         ev = QVBoxLayout(exp_box)
         ev.setContentsMargins(10, 14, 10, 10)
         ev.setSpacing(6)
+        self.btn_export_sim_snap = QPushButton("保存当前仿真雷达画面截图…")
+        self.btn_export_sim_snap.clicked.connect(self._export_sim_snapshot)
         self.btn_open_ew = QPushButton("展开独立电子战参数窗")
         self.btn_open_ew.clicked.connect(lambda: self.openToolRequested.emit("ew"))
         self.btn_open_proto = QPushButton("打开自定义协议逆向 / 解析向导")
         self.btn_open_proto.clicked.connect(lambda: self.openToolRequested.emit("proto_wizard"))
         self.btn_open_mission = QPushButton("打开多参数任务回放与对比实验室")
         self.btn_open_mission.clicked.connect(lambda: self.openToolRequested.emit("mission_compare"))
-        for btn in (self.btn_open_ew, self.btn_open_proto, self.btn_open_mission):
+        for btn in (self.btn_export_sim_snap, self.btn_open_ew, self.btn_open_proto, self.btn_open_mission):
             ev.addWidget(btn)
-        slot_lbl = QLabel(
-            "拓展架构预留：FMCW ADC/IF → 1D/2D FFT 处理槽位 · plugins/*.py 热发现 · ROS 2 / MCAP / CAN-FD"
-        )
-        slot_lbl.setObjectName("hintLabel")
-        slot_lbl.setWordWrap(True)
-        ev.addWidget(slot_lbl)
         v.addWidget(exp_box)
         return self._wrap_scroll(page)
 
@@ -548,11 +588,11 @@ class LabWorkspaceWidget(QWidget):
     def apply_scenario(self, drv_id: str, sc_id: str, *, auto_start: bool = True) -> None:
         """直接在 Page 2 仿真雷达加载指定数字孪生与战术/物理场景。"""
         prof = SCENARIO_PROFILES.get(sc_id, {})
-        want_drv = str(prof.get("sim_driver") or drv_id or "sim")
+        want_drv = "raw_adc_lab" if drv_id == "raw_adc_lab" else str(prof.get("sim_driver") or drv_id or "sim")
         self._load_twin_driver(want_drv, sc_id)
         if sc_id == "drone":
             self.sim_view_tabs.setCurrentWidget(self.sim_rhi)
-        elif want_drv in ("sim_aesa", "sim_air_aesa", "sim_awr1843"):
+        elif want_drv in ("sim_aesa", "sim_air_aesa", "sim_awr1843", "raw_adc_lab"):
             self.sim_view_tabs.setCurrentWidget(self.sim_rd)
         else:
             self.sim_view_tabs.setCurrentWidget(self.sim_ascope)
@@ -560,6 +600,34 @@ class LabWorkspaceWidget(QWidget):
             self.btn_sim_toggle.setChecked(True)
             self._on_toggle_sim(True)
         self.scenarioLaunchRequested.emit(want_drv, sc_id)
+
+    def _sync_dsp_config(self, *_args) -> None:
+        self._dsp_cfg.window = str(self.cb_dsp_window.currentData() or "hann")
+        self._dsp_cfg.mti_cancel = bool(self.chk_dsp_mti.isChecked())
+        self._dsp_cfg.angle_method = str(self.cb_dsp_angle.currentData() or "fft")
+        if self._sim_drv_id == "raw_adc_lab" and self.btn_sim_toggle.isChecked():
+            self._step_simulation()
+
+    def _enter_dsp_lab(self) -> None:
+        ti = self.cb_twin.findData("raw_adc_lab")
+        if ti >= 0 and self.cb_twin.currentIndex() != ti:
+            self.cb_twin.blockSignals(True)
+            self.cb_twin.setCurrentIndex(ti)
+            self.cb_twin.blockSignals(False)
+        self.apply_scenario("raw_adc_lab", "patrol", auto_start=True)
+        self.sim_view_tabs.setCurrentWidget(self.sim_rd)
+
+    def _export_sim_snapshot(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存仿真雷达画面截图",
+            f"lookout-sim-{self._sim_drv_id}.png",
+            "PNG 图片 (*.png)",
+        )
+        if not path:
+            return
+        ok_save = self.sim_ppi.grab().save(path, "PNG")
+        self.append_event_log(f"{'✅ 已保存截图' if ok_save else '❌ 截图保存失败'}: {path}")
 
     def _on_twin_combo_changed(self) -> None:
         did = str(self.cb_twin.currentData() or "sim")
@@ -579,26 +647,39 @@ class LabWorkspaceWidget(QWidget):
                 pass
             self._sim_drv = None
 
-        drivers = available_drivers()
-        cls = drivers.get(drv_id) or drivers.get("sim")
-        if cls is None:
-            return
-        self._sim_drv_id = str(getattr(cls, "id", drv_id))
-        drv = cls()
-        try:
-            mode = "rhi_3d" if sc_id == "drone" else ("staring" if sc_id == "automotive" else "rotating")
-            drv.open(mode=mode)
-        except Exception:
-            drv.open()
-        self._sim_drv = drv
-        caps = drv.resolve_capabilities()
-        prof = SCENARIO_PROFILES.get(sc_id, {})
+        if drv_id == "raw_adc_lab":
+            self._sim_drv_id = "raw_adc_lab"
+            self._sync_dsp_config()
+            caps = self._dsp_cfg.capabilities(name="相干 FMCW ADC → FFT 实验室", source="sim")
+            self._dsp_targets = [
+                Target(x=2.1, y=6.2, vx=0.35, vy=1.4, snr=0.92),
+                Target(x=-3.0, y=10.4, vx=-0.25, vy=-2.1, snr=0.88),
+                Target(x=1.6, y=14.5, vx=0.15, vy=2.6, snr=0.86),
+            ]
+            prof = SCENARIO_PROFILES.get(sc_id, {})
+            rmax = float(caps.range_max)
+            self._sim_caps = caps
+        else:
+            drivers = available_drivers()
+            cls = drivers.get(drv_id) or drivers.get("sim")
+            if cls is None:
+                return
+            self._sim_drv_id = str(getattr(cls, "id", drv_id))
+            drv = cls()
+            try:
+                mode = "rhi_3d" if sc_id == "drone" else ("staring" if sc_id == "automotive" else "rotating")
+                drv.open(mode=mode)
+            except Exception:
+                drv.open()
+            self._sim_drv = drv
+            caps = drv.resolve_capabilities()
+            prof = SCENARIO_PROFILES.get(sc_id, {})
 
-        rmax = float(prof.get("range_m", 0.0) or 0.0)
-        if rmax <= 0.0:
-            rmax = float(getattr(caps, "range_max", 12.0) or 12.0)
-        caps.range_max = rmax
-        self._sim_caps = caps
+            rmax = float(prof.get("range_m", 0.0) or 0.0)
+            if rmax <= 0.0:
+                rmax = float(getattr(caps, "range_max", 12.0) or 12.0)
+            caps.range_max = rmax
+            self._sim_caps = caps
 
         self.sp_sim_range.blockSignals(True)
         self.sp_sim_range.setValue(rmax)
@@ -616,9 +697,13 @@ class LabWorkspaceWidget(QWidget):
             self.cb_scenario.setCurrentIndex(si)
             self.cb_scenario.blockSignals(False)
 
-        self._station.set_scenario(sc_id, range_max=rmax)
-        jam = str(prof.get("default_jam", "none") or "none")
-        self._station.jam_mode = jam
+        if drv_id == "raw_adc_lab":
+            self._station.objects.clear()
+            self._station.jam_mode = "none"
+        else:
+            self._station.set_scenario(sc_id, range_max=rmax)
+            jam = str(prof.get("default_jam", "none") or "none")
+            self._station.jam_mode = jam
         if hasattr(self, "ew_panel"):
             self.ew_panel.sync_from_station(rmax)
 
@@ -762,24 +847,54 @@ class LabWorkspaceWidget(QWidget):
         self._step_simulation()
 
     def _step_simulation(self) -> RadarFrame | None:
-        if self._sim_drv is None:
-            return None
-        raw_fr = self._sim_drv.read()
-        if raw_fr is None:
-            return None
-
         now = time.monotonic()
         dt = max(0.005, min(0.5, now - self._last_step_t))
         self._last_step_t = now
         rmax = self._sim_caps.range_max
-        if self._station.active():
-            raw_fr = self._station.merge_into_frame(
-                raw_fr,
-                self._sim_caps,
-                dt,
-                threshold=0.28,
-                cfar_mode=self._cfar_mode,
+
+        if self._sim_drv_id == "raw_adc_lab":
+            for t in self._dsp_targets:
+                t.x += t.vx * dt
+                t.y += t.vy * dt
+                r = math.hypot(t.x, t.y)
+                az = abs(math.degrees(math.atan2(t.x, max(1e-3, t.y))))
+                if r < 1.8 or r > rmax * 0.92 or az > 52.0:
+                    t.vx = -t.vx
+                    t.vy = -t.vy
+                    t.x = max(-rmax * 0.65, min(rmax * 0.65, t.x))
+                    t.y = max(2.2, min(rmax * 0.88, t.y))
+            extra = [
+                Target(x=obj.x, y=obj.y, vx=obj.vx, vy=obj.vy, snr=obj.amp)
+                for obj in self._station.objects
+            ]
+            clutter_amp = 0.55 if self._walls else 0.35
+            noise_lvl = 0.03 + (self._physics_cfg.noise_level * 0.25 if self._physics_cfg.enabled else 0.0)
+            cube = synthesize_iq_cube(
+                self._dsp_cfg,
+                list(self._dsp_targets) + extra,
+                snr_noise=noise_lvl,
+                clutter_amp=clutter_amp,
             )
+            raw_fr = process_iq_cube(
+                cube,
+                self._dsp_cfg,
+                timestamp=now,
+                source="相干 FMCW ADC → FFT 实验室",
+            )
+        else:
+            if self._sim_drv is None:
+                return None
+            raw_fr = self._sim_drv.read()
+            if raw_fr is None:
+                return None
+            if self._station.active():
+                raw_fr = self._station.merge_into_frame(
+                    raw_fr,
+                    self._sim_caps,
+                    dt,
+                    threshold=0.28,
+                    cfar_mode=self._cfar_mode,
+                )
 
         if self._physics_cfg.enabled:
             apply_realistic_physics_to_frame(

@@ -10,7 +10,7 @@ from typing import Any
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -27,6 +27,7 @@ _SIM_PROTOCOLS: tuple[tuple[str, str], ...] = (
     ("marine_spoke", "航海 Navico Spoke (marine_spoke)"),
     ("asterix_cat048", "空管 ASTERIX CAT048"),
     ("adsb_beast", "ADS-B Mode-S Beast"),
+    ("raw_adc", "原始 ADC / DCA1000 I/Q (raw_adc)"),
 )
 
 _QUICK_CMDS: tuple[tuple[str, bytes], ...] = (
@@ -188,8 +189,13 @@ class LinkConsoleWidget(QWidget):
         self.btn_export_tracks.setMinimumWidth(48)
         self.btn_export_tracks.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.btn_export_tracks.clicked.connect(self.exportTracksRequested.emit)
-        cap_row.addWidget(self.btn_raw_rec, 3)
+        self.btn_hw_checklist = QPushButton("验包指南")
+        self.btn_hw_checklist.setMinimumWidth(48)
+        self.btn_hw_checklist.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.btn_hw_checklist.clicked.connect(self._show_hw_checklist)
+        cap_row.addWidget(self.btn_raw_rec, 2)
         cap_row.addWidget(self.btn_export_tracks, 2)
+        cap_row.addWidget(self.btn_hw_checklist, 2)
         tg.addLayout(cap_row, 4, 0, 1, 4)
         tg.setColumnStretch(1, 1)
         tg.setColumnStretch(3, 1)
@@ -362,6 +368,20 @@ class LinkConsoleWidget(QWidget):
         proto = str(self.cb_sim_proto.currentData() or "ti_mmwave")
         port = int(self.sp_sim_port.value())
         self.simLaunchRequested.emit(proto, port)
+
+    def _show_hw_checklist(self) -> None:
+        QMessageBox.information(
+            self,
+            "真机上电 3 分钟验包指南（A1~A4 / B4）",
+            "1. 选对应硬件驱动，端口自动匹配默认波特率：\n"
+            "   • A1 LD19 / LD06：serial://COMx?baud=230400\n"
+            "   • A2 HLK-LD2450 / LD2410：serial://COMx?baud=256000\n"
+            "   • A3 BLE GATT（bleak）：ble://AA:BB:CC:DD:EE:FF\n"
+            "   • B4 TI DCA1000 原始 ADC：udp://0.0.0.0:4098\n\n"
+            "2. 在端点末尾追加 &record=capture.bin 或点击「录制原始 .bin」，录 10 秒原始字节流。\n\n"
+            "3. 运行回归校验并纳入 tests/fixtures/manifest.json：\n"
+            "   python tools/capture_check.py capture.bin --driver <id>",
+        )
 
     def _emit_quick(self, label: str, payload: bytes) -> None:
         self.append_tx_log(f"> {label}")

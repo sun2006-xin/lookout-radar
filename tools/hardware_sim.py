@@ -30,7 +30,9 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from radarscope.core.dsp import FmcwConfig, synthesize_iq_cube
 from radarscope.core.geodesy import enu_to_geodetic
+from radarscope.core.model import Target
 from radarscope.core.sim_physics import (
     RealisticPhysicsConfig,
     apply_sensor_noise,
@@ -47,6 +49,7 @@ from radarscope.core.wire_encoders import (
     encode_ld2450_frame,
     encode_mcu_polar_frame,
     encode_navico_spoke_packet,
+    encode_raw_adc_frame,
     encode_ti_tlv_packet,
     parse_host_command,
 )
@@ -311,6 +314,17 @@ class HardwareSimServer:
                 ]
             else:
                 self._deception_targets = [_SimTarget(*t) for t in deception_targets]
+        elif self.protocol == "raw_adc":
+            self._range_max = 20.0
+            self._targets = [
+                _SimTarget("ADC-1", 1, 2.1, 6.2, 0.0, 0.35, 1.4, 0.92),
+                _SimTarget("ADC-2", 2, -3.0, 10.4, 0.0, -0.25, -2.1, 0.88),
+                _SimTarget("ADC-3", 3, 1.6, 14.5, 0.0, 0.15, 2.6, 0.86),
+            ]
+            self._wall_clutter = (
+                (-1.2, 4.4, 0.0, 0.65),
+                (2.4, 9.0, 0.0, 0.55),
+            )
         else:
             self._targets = [
                 _SimTarget("T1", 1, 1.2, 2.5, 0.8, 0.35, -0.12, 0.85),
@@ -1258,6 +1272,49 @@ class HardwareSimServer:
             )
         return b"".join(chunks)
 
+    def _encode_raw_adc_locked(self) -> bytes:
+        cfg = FmcwConfig(
+            fc_hz=77.0e9,
+            slope_hz_per_s=30.0e12,
+            fs_hz=4.0e6,
+            chirp_interval_s=60.0e-6,
+            n_adc=64,
+            n_chirp=32,
+            n_rx=4,
+            fov_deg=120.0,
+        )
+        sim_targets: list[Target] = []
+        has_clutter = False
+        for _tid, bx, by, bz, bvx, bvy, rcs, is_clutter in self._body_scatterers_locked():
+            if is_clutter:
+                has_clutter = True
+                continue
+            sim_targets.append(
+                Target(
+                    x=bx,
+                    y=by,
+                    z=bz,
+                    vx=bvx,
+                    vy=bvy,
+                    snr=max(0.25, min(1.5, float(rcs) * self._gain)),
+                )
+            )
+        noise = 0.035 + (self._physics_cfg.noise_level * 0.25 if self._physics_cfg.enabled else 0.0)
+        cube = synthesize_iq_cube(
+            cfg,
+            sim_targets,
+            snr_noise=noise,
+            clutter_amp=0.55 if has_clutter else 0.0,
+        )
+        return encode_raw_adc_frame(
+            cube,
+            fc_hz=cfg.fc_hz,
+            slope_hz_per_s=cfg.slope_hz_per_s,
+            fs_hz=cfg.fs_hz,
+            chirp_interval_s=cfg.chirp_interval_s,
+            seq=self._frame_no,
+        )
+
     def _split_chunks(self, payload: bytes) -> list[bytes]:
         if not self.chunk_jitter or len(payload) <= 4:
             return [payload]
@@ -1335,6 +1392,7 @@ _PROTOCOL_ENCODERS: dict[str, Callable[[HardwareSimServer], bytes]] = {
     "asterix_cat048": HardwareSimServer._encode_asterix_cat048_locked,
     "adsb_beast": HardwareSimServer._encode_adsb_beast_locked,
     "ew_deception": HardwareSimServer._encode_ti_mmwave_locked,
+    "raw_adc": HardwareSimServer._encode_raw_adc_locked,
 }
 
 

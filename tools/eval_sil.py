@@ -44,6 +44,7 @@ _PROTOCOL_TO_DRIVER: dict[str, str] = {
     "marine_spoke": "marine_spoke",
     "asterix_cat048": "asterix",
     "adsb_beast": "adsb",
+    "raw_adc": "raw_adc",
 }
 _OSPA_CUTOFF_M = 10.0
 LOG = logging.getLogger("radarscope.eval_sil")
@@ -394,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         ("marine_spoke (360° Navico)", "marine_spoke", 0.0, 0.0, True),
         ("asterix_cat048 (空管全量 FRN)", "asterix_cat048", 0.0, 0.0, True),
         ("adsb_beast (Mode-S 30005)", "adsb_beast", 0.0, 0.0, True),
+        ("raw_adc (FMCW ADC→2D-FFT)", "raw_adc", 0.0, 0.0, True),
     ]
 
     print(

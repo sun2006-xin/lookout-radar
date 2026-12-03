@@ -77,5 +77,15 @@
     "min_targets": 6,
     "min_bad": 2,
     "require_3d": true
+  },
+  {
+    "file": "dca1000_raw_adc_sample.bin",
+    "driver": "raw_adc",
+    "chunk": 4096,
+    "min_frames": 4,
+    "min_peak": 0.4,
+    "min_targets": 6,
+    "min_bad": 2,
+    "require_scan": true
   }
 ]

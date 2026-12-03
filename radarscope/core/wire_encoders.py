@@ -743,3 +743,65 @@ def encode_asterix_cat048_block(
 
     body = b"".join(encoded_recs)
     return struct.pack(">BH", 48, 3 + len(body)) + body
+
+
+RAW_ADC_MAGIC = b"RSAD"
+RAW_ADC_HDR_FMT = "<4sHHHffffII"
+RAW_ADC_HDR_SIZE = struct.calcsize(RAW_ADC_HDR_FMT)  # 34 bytes
+
+
+def encode_dca1000_udp_packets(
+    iq_bytes: bytes,
+    *,
+    start_seq: int = 1,
+    start_byte_count: int = 0,
+    mtu_payload: int = 1456,
+) -> list[bytes]:
+    """将交织 int16 I/Q 负载拆分为标准 TI DCA1000 10B UDP 头 + payload 分片。"""
+    step = max(16, int(mtu_payload) & ~3)
+    packets: list[bytes] = []
+    seq = max(1, int(start_seq))
+    byte_count = max(0, int(start_byte_count))
+    for off in range(0, len(iq_bytes), step):
+        chunk = iq_bytes[off: off + step]
+        hdr = struct.pack("<I", seq & 0xFFFFFFFF) + (byte_count & 0xFFFFFFFFFFFF).to_bytes(6, "little")
+        packets.append(hdr + chunk)
+        seq += 1
+        byte_count += len(chunk)
+    return packets
+
+
+def encode_raw_adc_frame(
+    cube: np.ndarray,
+    *,
+    fc_hz: float = 77.0e9,
+    slope_hz_per_s: float = 30.0e12,
+    fs_hz: float = 4.0e6,
+    chirp_interval_s: float = 60.0e-6,
+    seq: int = 0,
+    scale: float = 4096.0,
+) -> bytes:
+    """将复数 ADC 立方体 (n_rx, n_chirp, n_adc) 封装为带 CRC16 的 RSAD 二进制帧。"""
+    from .dsp import iq_cube_to_int16
+
+    c = np.asarray(cube, dtype=np.complex64)
+    if c.ndim != 3:
+        raise ValueError(f"Expected 3D ADC cube, got shape={c.shape}")
+    n_rx, n_chirp, n_adc = c.shape
+    payload = iq_cube_to_int16(c, scale=scale)
+    hdr = struct.pack(
+        RAW_ADC_HDR_FMT,
+        RAW_ADC_MAGIC,
+        int(n_rx),
+        int(n_chirp),
+        int(n_adc),
+        float(fc_hz / 1e9),
+        float(slope_hz_per_s / 1e12),
+        float(fs_hz / 1e6),
+        float(chirp_interval_s * 1e6),
+        len(payload),
+        int(seq) & 0xFFFFFFFF,
+    )
+    frame_wo_crc = hdr + payload
+    crc = _crc16_modbus(frame_wo_crc)
+    return frame_wo_crc + struct.pack("<H", crc)
