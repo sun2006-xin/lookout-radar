@@ -962,6 +962,8 @@ class MainWindow(ConnectionController, ExportController,
         if not self.sim_station.active():
             self.dock_ew.hide()
             self.dock_zones.hide()
+        # 防止旧版 windowState 把非必需的底部近距监视小雷达长期卡在右侧挤压控件区
+        self.dock_near.hide()
         # 防止之前意外把主波形/航迹台拖成居中悬空浮动框导致无法操作或重启仍卡在中间
         for dk in (self.dock_scope, self.dock_ew, self.dock_zones, self.dock_link, self.dock_near):
             if dk.isFloating():
@@ -1104,6 +1106,7 @@ class MainWindow(ConnectionController, ExportController,
         self.tabifyDockWidget(self.dock_scope, self.dock_ew)
         self.tabifyDockWidget(self.dock_scope, self.dock_zones)
         self.tabifyDockWidget(self.dock_scope, self.dock_link)
+        self.dock_near.hide()
         self.dock_link.show()
         self.dock_scope.show()
         self.dock_scope.raise_()
@@ -1147,6 +1150,7 @@ class MainWindow(ConnectionController, ExportController,
             self.waterfall.setVisible(True)
             self.dock_ew.hide()
             self.dock_zones.hide()
+            self.dock_near.hide()
             self.dock_link.show()
             self.dock_scope.show()
             self.dock_scope.raise_()

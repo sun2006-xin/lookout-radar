@@ -519,26 +519,28 @@ class ConnectionController:
         self._toggle_connect()
 
     def launch_hardware_sim(self, protocol: str = "ti_mmwave", port: int = 9100, **opts) -> str:
-        """以独立外部子进程启动 tools/hardware_sim.py，并返回真实端点字符串。"""
+        """以独立外部子进程启动虚拟硬件发包台，并返回真实端点字符串。"""
         self.stop_hardware_sim()
 
         script = Path(__file__).resolve().parents[2] / "tools" / "hardware_sim.py"
-        if not script.exists():
-            raise FileNotFoundError(f"外部虚拟硬件脚本不存在：{script}")
-
-        transport = str(opts.get("transport", "tcp"))
-        host = str(opts.get("host", "127.0.0.1"))
-        port_int = int(port)
+        is_frozen = bool(getattr(sys, "frozen", False))
+        sim_args = [
+            "--protocol", str(protocol),
+            "--transport", str(opts.get("transport", "tcp")),
+            "--host", str(opts.get("host", "127.0.0.1")),
+            "--port", str(int(port)),
+        ]
         startup_timeout = max(0.001, float(opts.get("startup_timeout", 5.0)))
 
-        cmd = [
-            sys.executable,
-            str(script),
-            "--protocol", str(protocol),
-            "--transport", transport,
-            "--host", host,
-            "--port", str(port_int),
-        ]
+        if script.exists():
+            cmd = [sys.executable, str(script), *sim_args]
+            run_cwd = str(script.parents[1])
+        elif is_frozen:
+            cmd = [sys.executable, "--hardware-sim", *sim_args]
+            run_cwd = str(Path(sys.executable).resolve().parent)
+        else:
+            raise FileNotFoundError(f"外部虚拟硬件脚本不存在：{script}")
+
         if "rate_hz" in opts or "rate" in opts:
             rate_val = opts.get("rate_hz", opts.get("rate"))
             cmd.extend(["--rate", str(float(rate_val))])
@@ -556,7 +558,7 @@ class ConnectionController:
             cmd.append("--chunk-jitter")
 
         popen_kw: dict = {
-            "cwd": str(script.parents[1]),
+            "cwd": run_cwd,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
@@ -755,6 +757,9 @@ class ConnectionController:
             "ld19": "ldlidar",
             "mcu_servo": "mcu_servo",
             "mcu_car": "mcu_car",
+            "marine_spoke": "marine_spoke",
+            "asterix_cat048": "asterix",
+            "adsb_beast": "adsb",
         }
         want_drv = proto_to_drv.get(protocol, protocol)
         if hasattr(self, "src_combo"):

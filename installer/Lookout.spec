@@ -4,14 +4,14 @@ from PyInstaller.utils.hooks import collect_submodules
 
 ASSETS_DIR = os.path.abspath(os.path.join(SPECPATH, '..', 'assets'))
 
-hiddenimports = []
+hiddenimports = ['tools.hardware_sim']
 hiddenimports += collect_submodules('radarscope')
 hiddenimports += collect_submodules('bleak')
 
 
 a = Analysis(
     ['../main.py'],
-    pathex=[],
+    pathex=['..'],
     binaries=[],
     datas=[(ASSETS_DIR, 'assets')],
     hiddenimports=hiddenimports,

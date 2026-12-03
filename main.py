@@ -85,7 +85,18 @@ def _headless_daemon(argv: list[str]) -> int:
     return 0
 
 
+def _headless_hardware_sim(argv: list[str]) -> int:
+    """`Lookout.exe --hardware-sim ...`：在独立无界面子进程中运行外部虚拟硬件发包台。"""
+    from tools.hardware_sim import main as sim_main
+
+    forwarded = [a for a in argv if a != "--hardware-sim"]
+    return int(sim_main(forwarded))
+
+
 def main() -> int:
+    if "--hardware-sim" in sys.argv:
+        return _headless_hardware_sim(sys.argv[1:])
+
     _setup_logging()
 
     if "--selftest" in sys.argv:

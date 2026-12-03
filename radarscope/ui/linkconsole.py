@@ -11,7 +11,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit,
-    QPushButton, QScrollArea, QSpinBox, QTreeWidget, QTreeWidgetItem,
+    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -24,6 +24,9 @@ _SIM_PROTOCOLS: tuple[tuple[str, str], ...] = (
     ("ld19", "思岚/乐动 LD19 (ld19)"),
     ("mcu_servo", "MCU 舵机扫掠 (mcu_servo)"),
     ("mcu_car", "MCU 小车位姿 (mcu_car)"),
+    ("marine_spoke", "航海 Navico Spoke (marine_spoke)"),
+    ("asterix_cat048", "空管 ASTERIX CAT048"),
+    ("adsb_beast", "ADS-B Mode-S Beast"),
 )
 
 _QUICK_CMDS: tuple[tuple[str, bytes], ...] = (
@@ -87,33 +90,41 @@ class LinkConsoleWidget(QWidget):
 
         self.cb_sim_proto = QComboBox()
         self.cb_sim_proto.setMinimumWidth(0)
+        self.cb_sim_proto.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_sim_proto.setMinimumContentsLength(10)
+        self.cb_sim_proto.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         for pid, plabel in _SIM_PROTOCOLS:
             self.cb_sim_proto.addItem(plabel, pid)
 
         self.sp_sim_port = QSpinBox()
         self.sp_sim_port.setRange(1, 65535)
         self.sp_sim_port.setValue(9100)
-        self.sp_sim_port.setMinimumWidth(68)
+        self.sp_sim_port.setMinimumWidth(56)
 
         self.btn_sim_start = QPushButton("启动仿真台")
         self.btn_sim_start.setObjectName("primaryBtn")
+        self.btn_sim_start.setMinimumWidth(0)
         self.btn_sim_start.clicked.connect(self._emit_sim_launch)
 
         self.btn_sim_stop = QPushButton("停止")
+        self.btn_sim_stop.setMinimumWidth(0)
         self.btn_sim_stop.clicked.connect(self.simStopRequested.emit)
 
         self.lbl_sim_state = QLabel("未启动")
         self.lbl_sim_state.setObjectName("hintLabel")
         self.lbl_sim_state.setWordWrap(True)
+        self.lbl_sim_state.setMinimumWidth(0)
+        self.lbl_sim_state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
 
         sg.addWidget(QLabel("协议"), 0, 0)
-        sg.addWidget(self.cb_sim_proto, 0, 1, 1, 2)
-        sg.addWidget(QLabel("端口"), 0, 3)
-        sg.addWidget(self.sp_sim_port, 0, 4)
-        sg.addWidget(self.btn_sim_start, 1, 0, 1, 2)
-        sg.addWidget(self.btn_sim_stop, 1, 2)
-        sg.addWidget(self.lbl_sim_state, 1, 3, 1, 2)
+        sg.addWidget(self.cb_sim_proto, 0, 1, 1, 3)
+        sg.addWidget(QLabel("端口"), 1, 0)
+        sg.addWidget(self.sp_sim_port, 1, 1)
+        sg.addWidget(self.btn_sim_start, 1, 2)
+        sg.addWidget(self.btn_sim_stop, 1, 3)
+        sg.addWidget(self.lbl_sim_state, 2, 0, 1, 4)
         sg.setColumnStretch(1, 1)
+        sg.setColumnStretch(2, 1)
 
         # ---- 2. 实时链路遥测卡 ----
         tele_box = QGroupBox("实时链路遥测")
@@ -133,6 +144,8 @@ class LinkConsoleWidget(QWidget):
             self.lbl_bad, self.lbl_resyncs, self.lbl_cmd_status,
         ):
             lbl.setFont(mfont)
+            lbl.setMinimumWidth(0)
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
         tg.addWidget(QLabel("RX 速率"), 0, 0)
         tg.addWidget(self.lbl_rx_bps, 0, 1)
@@ -144,7 +157,7 @@ class LinkConsoleWidget(QWidget):
         tg.addWidget(self.lbl_bad, 1, 3)
         tg.addWidget(QLabel("重同步"), 2, 0)
         tg.addWidget(self.lbl_resyncs, 2, 1)
-        tg.addWidget(QLabel("指令回执"), 2, 2)
+        tg.addWidget(QLabel("回执"), 2, 2)
         tg.addWidget(self.lbl_cmd_status, 2, 3)
         tg.setColumnStretch(1, 1)
         tg.setColumnStretch(3, 1)
@@ -160,8 +173,9 @@ class LinkConsoleWidget(QWidget):
         self.meta_tree.setAlternatingRowColors(True)
         self.meta_tree.setUniformRowHeights(True)
         self.meta_tree.setEditTriggers(QTreeWidget.NoEditTriggers)
-        self.meta_tree.setMinimumHeight(110)
-        self.meta_tree.setMaximumHeight(165)
+        self.meta_tree.setMinimumWidth(0)
+        self.meta_tree.setMinimumHeight(130)
+        self.meta_tree.setMaximumHeight(220)
         hh = self.meta_tree.header()
         hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -178,11 +192,13 @@ class LinkConsoleWidget(QWidget):
         self.cb_tx_mode = QComboBox()
         self.cb_tx_mode.addItem("ASCII", "ascii")
         self.cb_tx_mode.addItem("HEX", "hex")
-        self.cb_tx_mode.setMinimumWidth(68)
+        self.cb_tx_mode.setMinimumWidth(56)
         self.ed_tx = QLineEdit()
+        self.ed_tx.setMinimumWidth(0)
         self.ed_tx.setPlaceholderText("输入指令如 sensorStart 或 AA 55 ...")
         self.ed_tx.returnPressed.connect(self._send_current_input)
         self.btn_send = QPushButton("发送")
+        self.btn_send.setMinimumWidth(0)
         self.btn_send.clicked.connect(self._send_current_input)
         tx_row.addWidget(self.cb_tx_mode)
         tx_row.addWidget(self.ed_tx, 1)
@@ -190,10 +206,11 @@ class LinkConsoleWidget(QWidget):
         txv.addLayout(tx_row)
 
         quick_row = QHBoxLayout()
-        quick_row.setSpacing(6)
+        quick_row.setSpacing(4)
         self.quick_buttons: list[QPushButton] = []
         for label, payload in _QUICK_CMDS:
             btn = QPushButton(label)
+            btn.setMinimumWidth(0)
             btn.clicked.connect(lambda _c=False, p=payload, lbl=label: self._emit_quick(lbl, p))
             quick_row.addWidget(btn)
             self.quick_buttons.append(btn)
@@ -205,7 +222,7 @@ class LinkConsoleWidget(QWidget):
         self.tx_log.setMaximumBlockCount(200)
         self.tx_log.setFont(mono_font(8))
         self.tx_log.setMinimumHeight(64)
-        self.tx_log.setMaximumHeight(88)
+        self.tx_log.setMaximumHeight(96)
         self.tx_log.setPlaceholderText("TX 下发与链路口回执日志…")
         txv.addWidget(self.tx_log)
 
@@ -227,18 +244,20 @@ class LinkConsoleWidget(QWidget):
         ):
             sp.valueChanged.connect(self._emit_calib)
 
-        self.chk_world_frame = QCheckBox("世界稳定模式 (World Frame)")
+        self.chk_world_frame = QCheckBox("世界稳定 (World)")
         self.chk_world_frame.setToolTip("开启后结合载具位姿将雷达回波/目标稳态映射至世界坐标系并补偿自速多普勒")
+        self.chk_world_frame.setMinimumWidth(0)
         self.chk_world_frame.toggled.connect(self._emit_calib)
 
         self.btn_reset_calib = QPushButton("归零")
+        self.btn_reset_calib.setMinimumWidth(0)
         self.btn_reset_calib.clicked.connect(self._reset_calib)
 
-        cg.addWidget(QLabel("正扫偏置 Δθ+"), 0, 0)
+        cg.addWidget(QLabel("正扫 Δθ+"), 0, 0)
         cg.addWidget(self.sp_fwd_bias, 0, 1)
-        cg.addWidget(QLabel("反扫偏置 Δθ-"), 0, 2)
+        cg.addWidget(QLabel("反扫 Δθ-"), 0, 2)
         cg.addWidget(self.sp_rev_bias, 0, 3)
-        cg.addWidget(QLabel("装偏角 ψ0"), 1, 0)
+        cg.addWidget(QLabel("装偏 ψ0"), 1, 0)
         cg.addWidget(self.sp_mount_yaw, 1, 1)
         cg.addWidget(QLabel("偏心 dx"), 1, 2)
         cg.addWidget(self.sp_mount_dx, 1, 3)
@@ -250,6 +269,7 @@ class LinkConsoleWidget(QWidget):
         cg.setColumnStretch(3, 1)
 
         inner = QWidget()
+        inner.setMinimumWidth(0)
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
@@ -277,7 +297,7 @@ class LinkConsoleWidget(QWidget):
         sp.setSingleStep(step)
         sp.setDecimals(decimals)
         sp.setSuffix(suffix)
-        sp.setMinimumWidth(64)
+        sp.setMinimumWidth(52)
         return sp
 
     def _emit_sim_launch(self) -> None:

@@ -3487,7 +3487,12 @@ def test_link_console_widget() -> None:
     console.btn_sim_stop.click()
     assert len(sim_launches) == 1 and len(sim_stops) == 1
 
-    console.resize(420, 620)
+    console.resize(330, 700)
+    console.show()
+    _app.processEvents()
+    for name in ("cb_sim_proto", "sp_sim_port", "btn_sim_stop", "lbl_fps", "sp_rev_bias", "chk_world_frame"):
+        cw = getattr(console, name)
+        assert cw.mapTo(console, cw.rect().bottomRight()).x() <= console.width(), f"窄面板下 {name} 右侧被裁切"
     pm = console.grab()
     assert not pm.isNull() and pm.width() > 0 and pm.height() > 0
     console.close()
@@ -3500,6 +3505,7 @@ def test_link_console_widget() -> None:
         assert hasattr(w, "link_console") and hasattr(w, "dock_link")
         assert w.dock_link in w.tabifiedDockWidgets(w.dock_scope), "dock_link 应与 dock_scope 共页停靠"
         assert w.link_console.minimumSizeHint().width() <= 450
+        assert w.dock_near.isVisible() is False, "非必需的底部近距监视小雷达默认应隐藏"
 
         # 未连接时诚实返回 False 且不抛异常
         assert w.send_driver_command(b"sensorStart\n") is False
@@ -3621,6 +3627,36 @@ def test_link_console_widget() -> None:
         _app.processEvents()
         assert "12" in w.link_console.lbl_good.text()
         assert w.link_console.meta_tree.topLevelItemCount() >= 1
+
+        # 冻结打包态应通过 --hardware-sim 入口拉起独立虚拟硬件子进程
+        import io
+        import subprocess
+        from unittest.mock import patch
+        seen_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            stdout = io.StringIO("LISTENING tcp://127.0.0.1:19100\n")
+            stderr = None
+            def poll(self):
+                return None
+            def terminate(self):
+                pass
+            def kill(self):
+                pass
+            def wait(self, timeout=None):
+                return 0
+
+        def _fake_popen(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            return _FakeProc()
+
+        with patch("radarscope.ui.controllers.sys.frozen", True, create=True), \
+             patch("pathlib.Path.exists", return_value=False), \
+             patch.object(subprocess, "Popen", side_effect=_fake_popen):
+            ep_frozen = w.launch_hardware_sim(protocol="ti_mmwave", port=0)
+            w.stop_hardware_sim()
+        assert ep_frozen == "tcp://127.0.0.1:19100", ep_frozen
+        assert seen_cmds and "--hardware-sim" in seen_cmds[0], seen_cmds
     finally:
         w.close()
 
