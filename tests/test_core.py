@@ -3500,7 +3500,11 @@ def test_link_console_widget() -> None:
     console.resize(330, 700)
     console.show()
     _app.processEvents()
-    for name in ("cb_sim_proto", "sp_sim_port", "btn_sim_stop", "lbl_fps", "sp_rev_bias", "chk_world_frame"):
+    for name in (
+        "cb_sim_proto", "sp_sim_port", "btn_sim_stop",
+        "lbl_fps", "lbl_watchdog", "btn_raw_rec", "btn_export_tracks",
+        "rx_hex_view", "sp_rev_bias", "chk_world_frame",
+    ):
         cw = getattr(console, name)
         assert cw.mapTo(console, cw.rect().bottomRight()).x() <= console.width(), f"窄面板下 {name} 右侧被裁切"
     pm = console.grab()
@@ -5643,6 +5647,69 @@ def test_realistic_sim_physics_and_event_injection() -> None:
     ok("高保真雷达物理内核与动态事件/故障注入端到端闭环")
 
 
+def test_host_watchdog_raw_capture_and_export() -> None:
+    """Task 2: 上位机链路看门狗、HEX/ASCII 原始监视、在线 .bin 抓包与航迹 CSV 导出闭环。"""
+    import csv
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from radarscope.core.driver import available_drivers
+    from radarscope.core.model import Target
+    from radarscope.ui.mainwindow import MainWindow
+    from tools.hardware_sim import HardwareSimServer
+
+    app = _ensure_qt_app()
+    srv = HardwareSimServer(protocol="mcu_servo", transport="tcp", port=0, rate_hz=40.0)
+    srv.start()
+    w = MainWindow()
+    w.show()
+    try:
+        drv = available_drivers()["mcu_servo"]()
+        drv.open(endpoint=f"tcp://127.0.0.1:{srv.bound_port}")
+        w.driver = drv
+        try:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                cap_file = Path(td) / "live_cap.bin"
+                assert drv._tr is not None
+                drv._tr.set_record_path(cap_file)
+
+                got_fr = None
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline and got_fr is None:
+                    got_fr = drv.read()
+                assert got_fr is not None, "真实 TCP 仿真驱动未收到帧"
+                w._last_frame_mono = time.monotonic()
+                w._refresh_link_diagnostics()
+                app.processEvents()
+
+                assert "在线" in w.link_console.lbl_watchdog.text()
+                assert len(w.link_console.rx_hex_view.toPlainText().strip()) >= 8
+                assert w.link_console.btn_raw_rec.isChecked() is True
+
+                drv._tr.set_record_path(None)
+                w._refresh_link_diagnostics()
+                assert cap_file.exists() and cap_file.stat().st_size > 0, "实时原始 .bin 抓包文件应非空"
+
+                w._last_frame_mono = time.monotonic() - 3.2
+                w._refresh_link_diagnostics()
+                assert "断流" in w.link_console.lbl_watchdog.text()
+
+                w.tracker.tracks = [Target(tid=7, x=1.5, y=3.5, vx=0.1, vy=-0.2, snr=0.92, threat=1, cls="car")]
+                csv_out = Path(td) / "tracks_export.csv"
+                n_rows = w.export_tracks_to_path(csv_out)
+                assert n_rows == 1 and csv_out.exists()
+                with open(csv_out, "r", encoding="utf-8-sig") as fp:
+                    rows = list(csv.reader(fp))
+                assert len(rows) == 2 and rows[1][0] == "7"
+        finally:
+            drv.close()
+            w.driver = None
+    finally:
+        w.close()
+        srv.stop()
+
+    ok("上位机链路看门狗、HEX/ASCII 监视、在线 .bin 抓包与航迹 CSV 导出闭环")
+
+
 def test_architecture_layer_ast_guard() -> None:
     """全仓 AST 分层门禁：core/ 零 PyQt5，ui/ 零 serial 与 struct.unpack。"""
     import ast
@@ -5726,6 +5793,7 @@ def main() -> int:
                test_stage3_asterix_full_and_adsb_beast,
                test_stage3_ew_deception_sil_and_high_throughput,
                test_realistic_sim_physics_and_event_injection,
+               test_host_watchdog_raw_capture_and_export,
                test_architecture_layer_ast_guard):
         fn()
     print(f"\n全部通过：{PASS} 组")

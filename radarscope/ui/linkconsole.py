@@ -77,13 +77,16 @@ class LinkConsoleWidget(QWidget):
     calibChanged = pyqtSignal(object, bool)
     simLaunchRequested = pyqtSignal(str, int)
     simStopRequested = pyqtSignal()
+    recordRawRequested = pyqtSignal(bool)
+    exportTracksRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         mfont = mono_font(8, bold=True)
 
         # ---- 1. 链路与硬件仿真器控制条 ----
-        sim_box = QGroupBox("硬件仿真发射台")
+        self.sim_box = QGroupBox("硬件仿真发射台")
+        sim_box = self.sim_box
         sg = QGridLayout(sim_box)
         sg.setContentsMargins(8, 12, 8, 8)
         sg.setSpacing(6)
@@ -146,9 +149,12 @@ class LinkConsoleWidget(QWidget):
         self.lbl_resyncs = QLabel("0")
         self.lbl_cmd_status = QLabel("--")
         self.lbl_cmd_status.setWordWrap(True)
+        self.lbl_watchdog = QLabel("未连接")
+        self.lbl_raw_bytes = QLabel("0 B")
         for lbl in (
             self.lbl_rx_bps, self.lbl_fps, self.lbl_good,
             self.lbl_bad, self.lbl_resyncs, self.lbl_cmd_status,
+            self.lbl_watchdog, self.lbl_raw_bytes,
         ):
             lbl.setFont(mfont)
             lbl.setMinimumWidth(0)
@@ -166,8 +172,43 @@ class LinkConsoleWidget(QWidget):
         tg.addWidget(self.lbl_resyncs, 2, 1)
         tg.addWidget(QLabel("回执"), 2, 2)
         tg.addWidget(self.lbl_cmd_status, 2, 3)
+        tg.addWidget(QLabel("看门狗"), 3, 0)
+        tg.addWidget(self.lbl_watchdog, 3, 1)
+        tg.addWidget(QLabel("录盘"), 3, 2)
+        tg.addWidget(self.lbl_raw_bytes, 3, 3)
+
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(6)
+        self.btn_raw_rec = QPushButton("录制原始 .bin")
+        self.btn_raw_rec.setCheckable(True)
+        self.btn_raw_rec.setMinimumWidth(52)
+        self.btn_raw_rec.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.btn_raw_rec.toggled.connect(self.recordRawRequested.emit)
+        self.btn_export_tracks = QPushButton("导出航迹")
+        self.btn_export_tracks.setMinimumWidth(48)
+        self.btn_export_tracks.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.btn_export_tracks.clicked.connect(self.exportTracksRequested.emit)
+        cap_row.addWidget(self.btn_raw_rec, 3)
+        cap_row.addWidget(self.btn_export_tracks, 2)
+        tg.addLayout(cap_row, 4, 0, 1, 4)
         tg.setColumnStretch(1, 1)
         tg.setColumnStretch(3, 1)
+
+        # ---- 2b. 原始报文 HEX / ASCII 监视器 ----
+        hex_box = QGroupBox("原始报文 (HEX/ASCII)")
+        hv = QVBoxLayout(hex_box)
+        hv.setContentsMargins(8, 12, 8, 8)
+        hv.setSpacing(4)
+        self.rx_hex_view = QPlainTextEdit()
+        self.rx_hex_view.setReadOnly(True)
+        self.rx_hex_view.setMaximumBlockCount(40)
+        self.rx_hex_view.setFont(mono_font(8))
+        self.rx_hex_view.setMinimumWidth(0)
+        self.rx_hex_view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.rx_hex_view.setMinimumHeight(56)
+        self.rx_hex_view.setMaximumHeight(82)
+        self.rx_hex_view.setPlaceholderText("等待原始字节流… (HEX / ASCII)")
+        hv.addWidget(self.rx_hex_view)
 
         # ---- 3. 当前帧解包语义树 ----
         tree_box = QGroupBox("当前帧解包语义树")
@@ -181,6 +222,7 @@ class LinkConsoleWidget(QWidget):
         self.meta_tree.setUniformRowHeights(True)
         self.meta_tree.setEditTriggers(QTreeWidget.NoEditTriggers)
         self.meta_tree.setMinimumWidth(0)
+        self.meta_tree.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.meta_tree.setMinimumHeight(130)
         self.meta_tree.setMaximumHeight(220)
         hh = self.meta_tree.header()
@@ -231,6 +273,8 @@ class LinkConsoleWidget(QWidget):
         self.tx_log.setReadOnly(True)
         self.tx_log.setMaximumBlockCount(200)
         self.tx_log.setFont(mono_font(8))
+        self.tx_log.setMinimumWidth(0)
+        self.tx_log.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.tx_log.setMinimumHeight(64)
         self.tx_log.setMaximumHeight(96)
         self.tx_log.setPlaceholderText("TX 下发与链路口回执日志…")
@@ -287,6 +331,7 @@ class LinkConsoleWidget(QWidget):
         lay.setSpacing(8)
         lay.addWidget(sim_box)
         lay.addWidget(tele_box)
+        lay.addWidget(hex_box)
         lay.addWidget(tree_box)
         lay.addWidget(tx_box)
         lay.addWidget(cal_box)
@@ -369,6 +414,53 @@ class LinkConsoleWidget(QWidget):
         """更新仿真发射台运行状态摘要。"""
         self.lbl_sim_state.setText(str(text or "未启动"))
         self.lbl_sim_state.setStyleSheet("color:#4ADE80;" if running else "")
+
+    def set_sim_section_visible(self, visible: bool) -> None:
+        """控制上位机侧栏内嵌仿真发射台区显隐（纯上位机主视角下默认迁至实验室页）。"""
+        self.sim_box.setVisible(bool(visible))
+
+    def set_watchdog(self, text: str, level: str = "idle") -> None:
+        """更新链路心跳与断流看门狗告警徽标。"""
+        palette = {
+            "ok": "color:#16A34A;font-weight:bold;",
+            "warn": "color:#D97706;font-weight:bold;",
+            "crit": "color:#DC2626;font-weight:bold;",
+            "idle": "",
+        }
+        self.lbl_watchdog.setText(str(text or "未连接"))
+        self.lbl_watchdog.setStyleSheet(palette.get(level, ""))
+
+    def set_raw_capture_state(self, active: bool, byte_count: int = 0, filename: str = "") -> None:
+        """同步原始 .bin 抓包按钮状态与已录盘字节统计。"""
+        if self.btn_raw_rec.isChecked() != bool(active):
+            self.btn_raw_rec.blockSignals(True)
+            self.btn_raw_rec.setChecked(bool(active))
+            self.btn_raw_rec.blockSignals(False)
+        self.btn_raw_rec.setText("停止抓包 .bin" if active else "录制原始 .bin")
+        if byte_count >= 1024 * 1024:
+            sz = f"{byte_count / (1024.0 * 1024.0):.2f} MB"
+        elif byte_count >= 1024:
+            sz = f"{byte_count / 1024.0:.1f} KB"
+        else:
+            sz = f"{int(byte_count)} B"
+        self.lbl_raw_bytes.setText(f"● {sz}" if active else sz)
+        self.lbl_raw_bytes.setStyleSheet("color:#DC2626;font-weight:bold;" if active else "")
+        if filename:
+            self.btn_raw_rec.setToolTip(f"当前原始抓包：{filename}")
+
+    def update_rx_preview(self, raw_bytes: bytes) -> None:
+        """格式化最近收到的原始字节流，以 8 字节一行展示 HEX + ASCII 字符预览。"""
+        data = bytes(raw_bytes or b"")
+        if not data:
+            return
+        view = data[-48:]
+        lines: list[str] = []
+        for off in range(0, len(view), 8):
+            chunk = view[off:off + 8]
+            hex_part = " ".join(f"{b:02X}" for b in chunk)
+            asc_part = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
+            lines.append(f"{hex_part:<23} |{asc_part}|")
+        self.rx_hex_view.setPlainText("\n".join(lines))
 
     def set_cmd_status(self, cmd_status: str) -> None:
         """仅更新指令回执文本，不重置链路计数。"""

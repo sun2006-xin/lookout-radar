@@ -17,8 +17,11 @@ A1：mainwindow 一度长到 1580 行，成了"什么都知道"的上帝对象�
 from __future__ import annotations
 
 from collections import deque
+import csv
 import logging
+import math
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -462,6 +465,8 @@ class ConnectionController:
             pass
         if reason:
             self._log_level("info", f"已断开：{reason}")
+        if hasattr(self, "_refresh_link_diagnostics"):
+            self._refresh_link_diagnostics()
 
     def _on_failed(self, msg: str) -> None:
         simulated = bool(getattr(self.driver, "simulated", False))
@@ -556,6 +561,14 @@ class ConnectionController:
             cmd.extend(["--drop-rate", str(float(opts["drop_rate"]))])
         if opts.get("chunk_jitter"):
             cmd.append("--chunk-jitter")
+        if opts.get("realistic"):
+            cmd.append("--realistic")
+        if "rain_mmh" in opts:
+            cmd.extend(["--rain-mmh", str(float(opts["rain_mmh"]))])
+        if "noise_level" in opts:
+            cmd.extend(["--noise-level", str(float(opts["noise_level"]))])
+        if "swerling_case" in opts:
+            cmd.extend(["--swerling", str(int(opts["swerling_case"]))])
 
         popen_kw: dict = {
             "cwd": run_cwd,
@@ -635,10 +648,12 @@ class ConnectionController:
             diag = " | ".join(tail_lines)
             raise RuntimeError(f"虚拟硬件子进程在握手后意外退出（exit={exit_code}）：{diag}")
 
+        self._hw_sim_endpoint = endpoint
         return endpoint
 
     def stop_hardware_sim(self) -> None:
         """安全终止并回收外部虚拟硬件子进程。"""
+        self._hw_sim_endpoint = ""
         fin = getattr(self, "_hw_sim_finalizer", None)
         self._hw_sim_finalizer = None
         if fin is not None:
@@ -739,16 +754,19 @@ class ConnectionController:
             lc.set_cmd_status(reason)
         return False
 
-    def _on_sim_launch_requested(self, protocol: str, port: int) -> None:
-        """响应链路控制台一键启动外部虚拟硬件子进程，并回填数据源与端点。"""
+    def _on_sim_launch_requested(self, protocol: str, port: int, **opts) -> None:
+        """响应链路控制台或仿真实验室一键启动外部虚拟硬件子进程，并回填数据源与端点。"""
         lc = getattr(self, "link_console", None)
+        lab = getattr(self, "lab_workspace", None)
         try:
-            endpoint = self.launch_hardware_sim(protocol=protocol, port=int(port))
+            endpoint = self.launch_hardware_sim(protocol=protocol, port=int(port), **opts)
         except Exception as exc:
             self._log_level("crit", f"外部仿真发射台启动失败：{exc}")
             if lc is not None:
                 lc.append_tx_log(f"仿真台启动失败：{exc}")
                 lc.set_sim_status(f"启动失败：{exc}", running=False)
+            if lab is not None and hasattr(lab, "set_sim_status"):
+                lab.set_sim_status(f"启动失败：{exc}", running=False)
             return
 
         proto_to_drv = {
@@ -776,15 +794,102 @@ class ConnectionController:
         if lc is not None:
             lc.append_tx_log(f"仿真台已就绪：{protocol} @ {endpoint}")
             lc.set_sim_status(f"运行中 · {endpoint}", running=True)
+        if lab is not None and hasattr(lab, "set_sim_status"):
+            lab.set_sim_status(f"运行中 · {protocol} @ {endpoint}", running=True)
 
     def _on_sim_stop_requested(self) -> None:
-        """响应链路控制台停止外部虚拟硬件子进程。"""
+        """响应链路控制台或仿真实验室停止外部虚拟硬件子进程。"""
         self.stop_hardware_sim()
         self._log_level("info", "外部仿真发射台已停止")
         lc = getattr(self, "link_console", None)
         if lc is not None:
             lc.append_tx_log("仿真台已停止")
             lc.set_sim_status("未启动", running=False)
+        lab = getattr(self, "lab_workspace", None)
+        if lab is not None and hasattr(lab, "set_sim_status"):
+            lab.set_sim_status("未启动", running=False)
+
+    def send_hardware_sim_command(self, cmd_text: str) -> bool:
+        """向外部硬件仿真台发送在线事件/物理参数控制命令（优先复用已连接驱动通道，回退直连控制端口）。"""
+        line = str(cmd_text or "").strip()
+        if not line:
+            return False
+        payload = (line + "\n").encode("utf-8")
+        lab = getattr(self, "lab_workspace", None)
+
+        ep = str(getattr(self, "_hw_sim_endpoint", "") or "")
+        drv = getattr(self, "driver", None)
+        if drv is not None and ep and str(getattr(self.endpoint_combo, "currentText", lambda: "")()).strip() == ep:
+            ok_tx = self.send_driver_command(payload)
+            if ok_tx:
+                if lab is not None and hasattr(lab, "append_event_log"):
+                    lab.append_event_log(f"[已通过主链路下发] {line}")
+                return True
+
+        if not ep:
+            if drv is not None and bool(getattr(drv, "supports_control", False)):
+                ok_tx = self.send_driver_command(payload)
+                if ok_tx and lab is not None and hasattr(lab, "append_event_log"):
+                    lab.append_event_log(f"[已下发驱动] {line}")
+                return ok_tx
+            self._log_level("warn", f"仿真事件未发送：外部仿真台未运行 ({line})")
+            if lab is not None and hasattr(lab, "append_event_log"):
+                lab.append_event_log(f"[未发送·未运行] {line}")
+            return False
+
+        try:
+            scheme, _, rest = ep.partition("://")
+            host, _, port_s = rest.rpartition(":")
+            host = host or "127.0.0.1"
+            port = int(port_s)
+            if scheme.lower() == "udp":
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as us:
+                    us.settimeout(1.0)
+                    us.sendto(payload, (host, port))
+            else:
+                with socket.create_connection((host, port), timeout=1.0) as ts:
+                    ts.settimeout(1.0)
+                    ts.sendall(payload)
+            self._log_level("ok", f"仿真控制/注入指令已发送：{line}")
+            if lab is not None and hasattr(lab, "append_event_log"):
+                lab.append_event_log(f"[直连发送] {line}")
+            return True
+        except Exception as exc:
+            self._log_level("warn", f"仿真控制发送失败 ({line})：{type(exc).__name__}: {exc}")
+            if lab is not None and hasattr(lab, "append_event_log"):
+                lab.append_event_log(f"[发送失败] {line} -> {exc}")
+            return False
+
+    def _refresh_link_diagnostics(self) -> None:
+        """刷新链路看门狗、原始 .bin 抓包字节计数与 RX HEX 监视窗。"""
+        lc = getattr(self, "link_console", None)
+        if lc is None:
+            return
+        drv = getattr(self, "driver", None)
+        if drv is None:
+            lc.set_watchdog("未连接", "idle")
+            lc.set_raw_capture_state(False, 0)
+            return
+
+        last_mono = float(getattr(self, "_last_frame_mono", 0.0) or 0.0)
+        if last_mono <= 0.0:
+            lc.set_watchdog("等待首帧…", "warn")
+        else:
+            age = max(0.0, time.monotonic() - last_mono)
+            if age >= 2.5:
+                lc.set_watchdog(f"断流 · {age:.1f}s", "crit")
+            elif age >= 1.0:
+                lc.set_watchdog(f"静默 · {age:.1f}s", "warn")
+            else:
+                lc.set_watchdog(f"在线 · {int(age * 1000)}ms", "ok")
+
+        tr_obj = getattr(drv, "_tr", None)
+        if tr_obj is not None:
+            if hasattr(tr_obj, "raw_capture_stats"):
+                active, rec_path, nbytes = tr_obj.raw_capture_stats()
+                lc.set_raw_capture_state(active, nbytes, Path(rec_path).name if rec_path else "")
+            if hasattr(tr_obj, "recent_rx_bytes"):
+                lc.update_rx_preview(tr_obj.recent_rx_bytes(48))
 
     # ================================================================== #
 
@@ -989,6 +1094,109 @@ class ExportController:
             msg = to_ros_laserscan(frame, threshold=self._thresh)
             n = write_mcap_json_log(p, [msg])
             self.log.push("ok", f"已导出 Foxglove MCAP 日志：{p.name}（{n} 帧）")
+
+    def toggle_raw_capture(self, on: bool) -> bool:
+        """在现有活跃连接上一键开启/关闭原始字节流 .bin 录盘（不中断连接）。"""
+        lc = getattr(self, "link_console", None)
+        drv = getattr(self, "driver", None)
+        if drv is None:
+            if lc is not None:
+                lc.set_raw_capture_state(False, 0)
+                lc.append_tx_log("原始抓包忽略：当前尚未连接设备")
+            self.log.push("warn", "请先连接硬件/链路，再开启原始 .bin 抓包")
+            return False
+
+        tr_obj = getattr(drv, "_tr", None)
+        if tr_obj is None or not hasattr(tr_obj, "set_record_path"):
+            if lc is not None:
+                lc.set_raw_capture_state(False, 0)
+                lc.append_tx_log("原始抓包不支持：该驱动未通过底层原始字节传输")
+            self.log.push("warn", f"驱动 {getattr(drv, 'label', type(drv).__name__)} 不支持原始 .bin 字节流抓包")
+            return False
+
+        if on:
+            did = str(getattr(drv, "id", "dev") or "dev")
+            cap_dir = self.data_dir / "captures"
+            out_path = cap_dir / f"raw_{did}_{time.strftime('%Y%m%d-%H%M%S')}.bin"
+            try:
+                tr_obj.set_record_path(out_path)
+            except Exception as exc:
+                self.log.push("warn", f"创建原始抓包文件失败：{exc}")
+                if lc is not None:
+                    lc.set_raw_capture_state(False, 0)
+                return False
+            if lc is not None:
+                lc.set_raw_capture_state(True, 0, out_path.name)
+                lc.append_tx_log(f"开始原始 .bin 抓包 → {out_path.name}")
+            self.log.push("ok", f"原始字节流抓包已开启 → {out_path}")
+            return True
+
+        _active, _old_str, nbytes = tr_obj.raw_capture_stats() if hasattr(tr_obj, "raw_capture_stats") else (False, "", 0)
+        old_path = tr_obj.set_record_path(None)
+        fname = old_path.name if old_path is not None else ""
+        if lc is not None:
+            lc.set_raw_capture_state(False, nbytes, fname)
+            lc.append_tx_log(f"已停止原始 .bin 抓包（{nbytes} B）：{fname}")
+        self.log.push("ok", f"原始抓包已停止并落盘：{fname}（{nbytes} B）")
+        return True
+
+    def export_tracks_to_path(self, path: str | Path) -> int:
+        """将当前活跃航迹（或最新一帧目标）导出为标准 UTF-8 CSV，返回导出行数。"""
+        tracks = list(getattr(self.tracker, "tracks", ()) or ())
+        if not tracks:
+            fr = getattr(self, "_last_frame_ref", None)
+            if fr is not None:
+                tracks = list(getattr(fr, "targets", ()) or ())
+        if not tracks:
+            return 0
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w", newline="", encoding="utf-8-sig") as fp:
+            writer = csv.writer(fp)
+            writer.writerow([
+                "tid", "x_m", "y_m", "z_m", "vx_mps", "vy_mps",
+                "range_m", "az_deg", "snr", "threat", "cls",
+            ])
+            for t in tracks:
+                x = float(getattr(t, "x", 0.0))
+                y = float(getattr(t, "y", 0.0))
+                z = float(getattr(t, "z", 0.0))
+                vx = float(getattr(t, "vx", 0.0))
+                vy = float(getattr(t, "vy", 0.0))
+                r_m = math.hypot(x, y)
+                az_deg = math.degrees(math.atan2(x, y)) % 360.0 if r_m > 1e-6 else 0.0
+                writer.writerow([
+                    int(getattr(t, "tid", 0) or 0),
+                    round(x, 4),
+                    round(y, 4),
+                    round(z, 4),
+                    round(vx, 4),
+                    round(vy, 4),
+                    round(r_m, 4),
+                    round(az_deg, 2),
+                    round(float(getattr(t, "snr", 0.0) or 0.0), 4),
+                    int(getattr(t, "threat", 0) or 0),
+                    str(getattr(t, "cls", "") or ""),
+                ])
+        return len(tracks)
+
+    def export_tracks_csv(self) -> int:
+        """响应控制台导出航迹 CSV 按钮。"""
+        tracks = list(getattr(self.tracker, "tracks", ()) or ())
+        if not tracks:
+            fr = getattr(self, "_last_frame_ref", None)
+            if not (fr is not None and getattr(fr, "targets", None)):
+                self.log.push("warn", "暂无航迹数据可导出")
+                return 0
+        default = self.data_dir / f"tracks_{time.strftime('%Y%m%d-%H%M%S')}.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出航迹列表 CSV", str(default), "CSV 文件 (*.csv)",
+        )
+        if not path:
+            return 0
+        n = self.export_tracks_to_path(path)
+        self.log.push("ok", f"已导出 {n} 条航迹到 {Path(path).name}")
+        return n
 
 
 

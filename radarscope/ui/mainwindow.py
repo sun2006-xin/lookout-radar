@@ -331,6 +331,12 @@ class MainWindow(ConnectionController, ExportController,
         self.link_console.calibChanged.connect(self._on_calib_changed)
         self.link_console.simLaunchRequested.connect(self._on_sim_launch_requested)
         self.link_console.simStopRequested.connect(self._on_sim_stop_requested)
+        self.link_console.recordRawRequested.connect(self.toggle_raw_capture)
+        self.link_console.exportTracksRequested.connect(self.export_tracks_csv)
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(500)
+        self._watchdog_timer.timeout.connect(self._refresh_link_diagnostics)
+        self._watchdog_timer.start()
         self.dock_link = QDockWidget("链路与协议台", self)
         self.dock_link.setObjectName("dock_link")
         self.dock_link.setWidget(self.link_console)
@@ -1911,6 +1917,7 @@ class MainWindow(ConnectionController, ExportController,
                 meta=link_meta,
                 cmd_status=cmd_st,
             )
+            self._refresh_link_diagnostics()
 
         if now - self._table_t > 0.15:
             self._table_t = now
@@ -2244,6 +2251,8 @@ class MainWindow(ConnectionController, ExportController,
 
     def closeEvent(self, ev) -> None:
         self._save()
+        if hasattr(self, "_watchdog_timer"):
+            self._watchdog_timer.stop()
         if getattr(self, "_sim_dlg", None) is not None:
             self._sim_dlg.close()
         self._want_connect = False

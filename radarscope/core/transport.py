@@ -73,9 +73,15 @@ class Transport(ABC):
     scheme = ""
 
     def __init__(self, record: str | None = None) -> None:
-        self._rec = open(record, "wb") if record else None
+        self._rec_lock = threading.Lock()
+        self._rec_path: Path | None = Path(record) if record else None
+        if self._rec_path is not None:
+            self._rec_path.parent.mkdir(parents=True, exist_ok=True)
+        self._rec = open(self._rec_path, "wb") if self._rec_path else None
         self._rec_buf_n = 0
+        self._rec_bytes = 0
         self._rec_last_flush = time.monotonic()
+        self._rx_ring = bytearray()
         self._line_buf = bytearray()
 
     # ---- 子类实现 ----
@@ -113,12 +119,14 @@ class Transport(ABC):
         return out
 
     def close(self) -> None:
-        if self._rec is not None:
-            try:
-                self._rec.close()
-            except Exception:
-                pass
-            self._rec = None
+        with self._rec_lock:
+            if self._rec is not None:
+                try:
+                    self._rec.flush()
+                    self._rec.close()
+                except Exception:
+                    pass
+                self._rec = None
 
     # ---- 公共 ----
     @property
@@ -129,15 +137,63 @@ class Transport(ABC):
     def label(self) -> str:
         return self.scheme
 
+    def set_record_path(self, path: str | Path | None) -> Path | None:
+        """动态开启或停止原始字节流落盘（线程安全）。返回生效路径或已关闭的旧路径。"""
+        with self._rec_lock:
+            old_path = self._rec_path
+            if self._rec is not None:
+                try:
+                    self._rec.flush()
+                    self._rec.close()
+                except Exception:
+                    pass
+                self._rec = None
+            if path is None:
+                self._rec_path = None
+                return old_path
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._rec = open(target, "wb")
+            self._rec_path = target
+            self._rec_bytes = 0
+            self._rec_buf_n = 0
+            self._rec_last_flush = time.monotonic()
+            return target
+
+    def raw_capture_stats(self) -> tuple[bool, str, int]:
+        """返回 (是否正在录盘, 文件路径, 已写入字节数)。"""
+        with self._rec_lock:
+            return (
+                self._rec is not None,
+                str(self._rec_path or ""),
+                int(self._rec_bytes),
+            )
+
+    def recent_rx_bytes(self, limit: int = 96) -> bytes:
+        """返回最近收到的原始 RX 字节切片，供上位机 HEX/ASCII 监视器展示。"""
+        cap = max(1, min(512, int(limit)))
+        with self._rec_lock:
+            return bytes(self._rx_ring[-cap:])
+
     def _record(self, data: bytes) -> None:
-        if self._rec is not None and data:
-            self._rec.write(data)
-            self._rec_buf_n += len(data)
-            now = time.monotonic()
-            if self._rec_buf_n >= 4096 or (now - self._rec_last_flush) >= 1.0:
-                self._rec.flush()
-                self._rec_buf_n = 0
-                self._rec_last_flush = now
+        if not data:
+            return
+        with self._rec_lock:
+            if len(data) >= 512:
+                self._rx_ring[:] = data[-512:]
+            else:
+                self._rx_ring.extend(data)
+                if len(self._rx_ring) > 512:
+                    del self._rx_ring[: len(self._rx_ring) - 512]
+            if self._rec is not None:
+                self._rec.write(data)
+                self._rec_bytes += len(data)
+                self._rec_buf_n += len(data)
+                now = time.monotonic()
+                if self._rec_buf_n >= 4096 or (now - self._rec_last_flush) >= 1.0:
+                    self._rec.flush()
+                    self._rec_buf_n = 0
+                    self._rec_last_flush = now
 
     def __enter__(self):
         self.open()
