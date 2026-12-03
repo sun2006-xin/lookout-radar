@@ -31,6 +31,14 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from radarscope.core.geodesy import enu_to_geodetic
+from radarscope.core.sim_physics import (
+    RealisticPhysicsConfig,
+    apply_sensor_noise,
+    multipath_ghost_scatterers,
+    radar_eq_swerling_energy,
+    ray_occluded_by_walls,
+    sample_thermal_false_alarms,
+)
 from radarscope.core.wire_encoders import (
     encode_adsb_beast_frame,
     encode_asterix_cat048_block,
@@ -202,6 +210,10 @@ class HardwareSimServer:
         station_bearing_deg: float = 0.0,
         deception_targets: list[tuple[str, int, float, float, float, float, float, float]] | None = None,
         world_t0: float | None = None,
+        realistic_physics: bool = False,
+        rain_mmh: float = 0.0,
+        noise_level: float = 0.12,
+        swerling_case: int = 1,
     ) -> None:
         if protocol not in _PROTOCOL_ENCODERS:
             raise ValueError(
@@ -223,6 +235,19 @@ class HardwareSimServer:
         self.car_speed = max(0.0, float(car_speed))
         self.replay_file = Path(replay_file) if replay_file is not None else None
         self._world_t0: float | None = float(world_t0) if world_t0 is not None else None
+        self._physics_cfg = RealisticPhysicsConfig(
+            enabled=bool(realistic_physics),
+            swerling_case=int(swerling_case),
+            rain_mmh=max(0.0, float(rain_mmh)),
+            noise_level=_clamp(float(noise_level), 0.0, 1.0),
+        )
+        self._injected_targets: list[_SimTarget] = []
+        self._injected_clutter: list[tuple[float, float, float, float]] = []
+        self._next_injected_tid: int = 700
+        self._fault_crc_remaining: int = 0
+        self._fault_drop_remaining: int = 0
+        self._fault_stall_until: float = 0.0
+        self._fault_injected_frames: int = 0
 
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
@@ -640,6 +665,17 @@ class HardwareSimServer:
         cmd_upper = str(parsed["cmd"]).upper()
         params: dict[str, float] = parsed.get("params", {})
         args = [str(a).upper() for a in parsed.get("args", [])]
+        kv: dict[str, str] = {str(k).lower(): str(v) for k, v in parsed.get("kv", {}).items()}
+
+        def _as_bool(raw: object, default: bool) -> bool:
+            if isinstance(raw, (int, float)):
+                return float(raw) != 0.0
+            tok = str(raw).strip().upper()
+            if tok in ("1", "TRUE", "ON", "YES", "ENABLE", "ENABLED"):
+                return True
+            if tok in ("0", "FALSE", "OFF", "NO", "DISABLE", "DISABLED"):
+                return False
+            return default
 
         with self._lock:
             self._rx_cmds += 1
@@ -657,10 +693,105 @@ class HardwareSimServer:
                 self._rate_hz = _clamp(float(params["rate_hz"]), 0.5, 200.0)
             elif "rate" in params:
                 self._rate_hz = _clamp(float(params["rate"]), 0.5, 200.0)
+            if "backlash_deg" in params:
+                self.backlash_deg = _clamp(float(params["backlash_deg"]), -15.0, 15.0)
+            elif "backlash" in params:
+                self.backlash_deg = _clamp(float(params["backlash"]), -15.0, 15.0)
+            if "car_speed" in params:
+                self.car_speed = max(0.0, min(30.0, float(params["car_speed"])))
+            if "drop_rate" in params:
+                self.drop_rate = _clamp(float(params["drop_rate"]), 0.0, 1.0)
             if "paused" in params:
                 self._paused = bool(float(params["paused"]) != 0.0)
-            elif cmd_upper == "SET" and len(args) >= 2 and args[0] == "PAUSED":
-                self._paused = args[1] in ("1", "TRUE", "ON", "YES")
+            elif cmd_upper == "SET" and len(args) >= 2:
+                sub = args[0]
+                if sub == "PAUSED":
+                    self._paused = _as_bool(args[1], self._paused)
+                elif sub in ("BACKLASH", "BACKLASH_DEG"):
+                    try:
+                        self.backlash_deg = _clamp(float(args[1]), -15.0, 15.0)
+                    except ValueError:
+                        pass
+                elif sub == "CAR_SPEED":
+                    try:
+                        self.car_speed = max(0.0, min(30.0, float(args[1])))
+                    except ValueError:
+                        pass
+                elif sub == "DROP_RATE":
+                    try:
+                        self.drop_rate = _clamp(float(args[1]), 0.0, 1.0)
+                    except ValueError:
+                        pass
+
+            if cmd_upper == "SET" and ((args and args[0] == "PHYSICS") or any(
+                k in params or k in kv
+                for k in ("enabled", "swerling", "occlusion", "multipath", "rain", "rain_mmh", "noise", "noise_level", "sigma_r", "sigma_az")
+            )):
+                if "enabled" in kv:
+                    self._physics_cfg.enabled = _as_bool(kv["enabled"], self._physics_cfg.enabled)
+                elif len(args) >= 2 and args[0] == "PHYSICS":
+                    self._physics_cfg.enabled = _as_bool(args[1], True)
+                if "swerling" in params:
+                    sc = int(params["swerling"])
+                    if sc in (0, 1, 3):
+                        self._physics_cfg.swerling_case = sc
+                if "occlusion" in kv:
+                    self._physics_cfg.occlusion = _as_bool(kv["occlusion"], self._physics_cfg.occlusion)
+                if "multipath" in kv:
+                    self._physics_cfg.multipath = _as_bool(kv["multipath"], self._physics_cfg.multipath)
+                if "rain_mmh" in params or "rain" in params:
+                    rval = float(params.get("rain_mmh", params.get("rain", 0.0)))
+                    self._physics_cfg.rain_mmh = _clamp(rval, 0.0, 120.0)
+                if "noise_level" in params or "noise" in params:
+                    nval = float(params.get("noise_level", params.get("noise", 0.12)))
+                    self._physics_cfg.noise_level = _clamp(nval, 0.0, 1.0)
+                if "sigma_r" in params:
+                    self._physics_cfg.sigma_r_m = _clamp(float(params["sigma_r"]), 0.0, 0.5)
+                if "sigma_az" in params:
+                    self._physics_cfg.sigma_az_deg = _clamp(float(params["sigma_az"]), 0.0, 3.0)
+
+            elif cmd_upper == "INJECT":
+                sub = args[0] if args else "TARGET"
+                if sub == "TARGET":
+                    tx = float(params.get("x", 0.5))
+                    ty = float(params.get("y", min(self._range_max * 0.5, 4.5)))
+                    tz = float(params.get("z", 0.6))
+                    vx = float(params.get("vx", 0.0))
+                    vy = float(params.get("vy", 0.45))
+                    rcs = max(0.05, float(params.get("rcs", 0.95)))
+                    tid = self._next_injected_tid
+                    self._next_injected_tid += 1
+                    self._injected_targets.append(
+                        _SimTarget(f"INJ-{tid}", tid, tx, ty, tz, vx, vy, rcs)
+                    )
+                    if len(self._injected_targets) > 16:
+                        self._injected_targets = self._injected_targets[-16:]
+                elif sub == "CLUTTER":
+                    cx = float(params.get("x", 0.0))
+                    cy = float(params.get("y", min(self._range_max * 0.45, 3.2)))
+                    rcs = max(0.1, float(params.get("rcs", 0.72)))
+                    spread = _clamp(float(params.get("radius", 0.35)), 0.05, 2.0)
+                    for dx, dy in ((0.0, 0.0), (-spread, 0.15 * spread), (spread, -0.1 * spread)):
+                        self._injected_clutter.append((cx + dx, cy + dy, 0.0, rcs))
+                    if len(self._injected_clutter) > 48:
+                        self._injected_clutter = self._injected_clutter[-48:]
+                elif sub == "FAULT":
+                    kind = kv.get("kind", "crc_burst").strip().lower()
+                    count = max(1, min(100, int(params.get("count", 5))))
+                    if kind in ("crc", "crc_burst", "bad_crc"):
+                        self._fault_crc_remaining += count
+                    elif kind in ("drop", "drop_burst", "loss"):
+                        self._fault_drop_remaining += count
+                    elif kind in ("stall", "freeze"):
+                        dur = _clamp(float(params.get("sec", 2.0)), 0.2, 15.0)
+                        self._fault_stall_until = max(self._fault_stall_until, time.monotonic() + dur)
+
+            elif cmd_upper == "CLEAR" and (not args or args[0] in ("INJECTED", "EVENTS", "ALL")):
+                self._injected_targets.clear()
+                self._injected_clutter.clear()
+                self._fault_crc_remaining = 0
+                self._fault_drop_remaining = 0
+                self._fault_stall_until = 0.0
 
             if cmd_upper in ("PAUSE", "SENSORSTOP", "STOP"):
                 self._paused = True
@@ -676,9 +807,16 @@ class HardwareSimServer:
                 has_clients = bool(self._tcp_clients)
             if not has_clients:
                 return
+        now = time.monotonic()
         with self._lock:
             paused = self._paused
-            if paused:
+            if paused or now < self._fault_stall_until:
+                return
+            if self._fault_drop_remaining > 0:
+                self._fault_drop_remaining -= 1
+                self._fault_injected_frames += 1
+                self._advance_physics_locked(dt)
+                self._frame_no += 1
                 return
             self._advance_physics_locked(dt)
             self._frame_no += 1
@@ -686,6 +824,19 @@ class HardwareSimServer:
                 payload = self._next_replay_chunk_locked()
             else:
                 payload = _PROTOCOL_ENCODERS[self.protocol](self)
+            if self._fault_crc_remaining > 0 and len(payload) >= 16:
+                self._fault_crc_remaining -= 1
+                self._fault_injected_frames += 1
+                if self.protocol == "ti_mmwave":
+                    b = bytearray(payload)
+                    b[15] ^= 0x55
+                    payload = bytes(b)
+                else:
+                    payload = payload[:-2] + bytes((payload[-2] ^ 0xFF, payload[-1] ^ 0x5A))
+            elif self._fault_crc_remaining > 0 and len(payload) >= 4:
+                self._fault_crc_remaining -= 1
+                self._fault_injected_frames += 1
+                payload = payload[:-2] + bytes((payload[-2] ^ 0xFF, payload[-1] ^ 0x5A))
             drop_rate = self.drop_rate
 
         if not payload:
@@ -735,7 +886,7 @@ class HardwareSimServer:
             # 2. 运动目标与单站欺骗假目标推进与边界反射
             bound = max(4.0, self._range_max * 0.85)
             is_omni = self.protocol in ("marine_spoke", "asterix_cat048", "adsb_beast")
-            for tgt in (*self._targets, *self._deception_targets):
+            for tgt in (*self._targets, *self._deception_targets, *self._injected_targets):
                 tgt.x += tgt.vx * dt
                 tgt.y += tgt.vy * dt
                 if abs(tgt.x - self._carrier_x) > bound:
@@ -749,6 +900,23 @@ class HardwareSimServer:
                     if (tgt.y - self._carrier_y) < 0.8 or (tgt.y - self._carrier_y) > bound:
                         tgt.vy = -tgt.vy
                         tgt.y = _clamp(tgt.y, self._carrier_y + 0.8, self._carrier_y + bound)
+
+        if self._world_t0 is not None and self.car_speed <= 0.0 and self._injected_targets:
+            bound = max(4.0, self._range_max * 0.85)
+            is_omni = self.protocol in ("marine_spoke", "asterix_cat048", "adsb_beast")
+            for tgt in self._injected_targets:
+                tgt.x += tgt.vx * dt
+                tgt.y += tgt.vy * dt
+                if abs(tgt.x - self._carrier_x) > bound:
+                    tgt.vx = -tgt.vx
+                    tgt.x = self._carrier_x + math.copysign(bound, tgt.x - self._carrier_x)
+                if is_omni:
+                    if abs(tgt.y - self._carrier_y) > bound:
+                        tgt.vy = -tgt.vy
+                        tgt.y = self._carrier_y + math.copysign(bound, tgt.y - self._carrier_y)
+                elif (tgt.y - self._carrier_y) < 0.8 or (tgt.y - self._carrier_y) > bound:
+                    tgt.vy = -tgt.vy
+                    tgt.y = _clamp(tgt.y, self._carrier_y + 0.8, self._carrier_y + bound)
 
         # 3. 舵机往复扫掠（-60° ~ +60°）与全向旋转雷达推进
         next_az = self._servo_az_deg + self._servo_dir * 6.0
@@ -767,14 +935,31 @@ class HardwareSimServer:
     def _body_scatterers_locked(self) -> list[tuple[int, float, float, float, float, float, float, bool]]:
         """将世界坐标目标与静态杂波变换至本车体坐标系（需在锁内调用）。
 
+        当开启 ``realistic_physics`` 时叠加视线遮挡阴影、二跳多径鬼影、
+        量测高斯噪声与接收机热噪虚警点。
         返回元组列表：(tid, bx, by, bz, bvx, bvy, rcs, is_clutter)
         """
         yaw_rad = math.radians(self._carrier_yaw_deg)
         cy_cos = math.cos(yaw_rad)
         cy_sin = math.sin(yaw_rad)
+        cfg = self._physics_cfg
 
-        out: list[tuple[int, float, float, float, float, float, float, bool]] = []
-        for tgt in (*self._targets, *self._deception_targets):
+        body_clutter: list[tuple[int, float, float, float, float, float, float, bool]] = []
+        body_walls: list[tuple[float, float, float, float]] = []
+        for idx, (wx, wy, wz, rcs) in enumerate((*self._wall_clutter, *self._injected_clutter), start=101):
+            dx = wx - self._carrier_x
+            dy = wy - self._carrier_y
+            bx = dx * cy_cos - dy * cy_sin
+            by = dx * cy_sin + dy * cy_cos
+            if cfg.enabled:
+                bx, by = apply_sensor_noise(bx, by, cfg, self._rng)
+            bvx = -self._carrier_vx * cy_cos + self._carrier_vy * cy_sin
+            bvy = -self._carrier_vx * cy_sin - self._carrier_vy * cy_cos
+            body_clutter.append((idx, bx, by, wz, bvx, bvy, rcs, True))
+            body_walls.append((bx, by, wz, rcs))
+
+        body_targets: list[tuple[int, float, float, float, float, float, float]] = []
+        for tgt in (*self._targets, *self._deception_targets, *self._injected_targets):
             dx = tgt.x - self._carrier_x
             dy = tgt.y - self._carrier_y
             bx = dx * cy_cos - dy * cy_sin
@@ -783,23 +968,54 @@ class HardwareSimServer:
             rvy = tgt.vy - self._carrier_vy
             bvx = rvx * cy_cos - rvy * cy_sin
             bvy = rvx * cy_sin + rvy * cy_cos
-            out.append((tgt.tid, bx, by, tgt.z, bvx, bvy, tgt.rcs, False))
+            eff_rcs = tgt.rcs
+            if cfg.enabled:
+                if cfg.occlusion and ray_occluded_by_walls(bx, by, body_walls, obstacle_radius=0.45):
+                    eff_rcs = tgt.rcs * 0.06
+                bx, by = apply_sensor_noise(bx, by, cfg, self._rng)
+            body_targets.append((tgt.tid, bx, by, tgt.z, bvx, bvy, eff_rcs))
 
-        for idx, (wx, wy, wz, rcs) in enumerate(self._wall_clutter, start=101):
-            dx = wx - self._carrier_x
-            dy = wy - self._carrier_y
-            bx = dx * cy_cos - dy * cy_sin
-            by = dx * cy_sin + dy * cy_cos
-            bvx = -self._carrier_vx * cy_cos + self._carrier_vy * cy_sin
-            bvy = -self._carrier_vx * cy_sin - self._carrier_vy * cy_cos
-            out.append((idx, bx, by, wz, bvx, bvy, rcs, True))
+        out: list[tuple[int, float, float, float, float, float, float, bool]] = [
+            (tid, bx, by, bz, bvx, bvy, rcs, False)
+            for tid, bx, by, bz, bvx, bvy, rcs in body_targets
+        ]
+        out.extend(body_clutter)
+
+        if cfg.enabled:
+            if cfg.multipath:
+                for gid, gx, gy, gz, gvx, gvy, grcs in multipath_ghost_scatterers(
+                    body_targets, body_walls, self._range_max, max_ghosts=6
+                ):
+                    out.append((gid, gx, gy, gz, gvx, gvy, grcs, True))
+            fov = (
+                360.0
+                if self.protocol in ("ld19", "marine_spoke", "asterix_cat048", "adsb_beast")
+                else 120.0
+            )
+            for fa_idx, (fx, fy, fsnr) in enumerate(
+                sample_thermal_false_alarms(0.4, self._range_max, fov, cfg, self._rng),
+                start=981,
+            ):
+                out.append((fa_idx, fx, fy, 0.0, 0.0, 0.0, fsnr, True))
 
         return out
 
     def _effective_energy_locked(self, r_m: float, rcs: float, is_clutter: bool) -> float:
+        phys_rcs = (
+            radar_eq_swerling_energy(
+                r_m,
+                rcs,
+                self._range_max,
+                self._physics_cfg,
+                self._rng,
+                is_clutter=is_clutter,
+            )
+            if self._physics_cfg.enabled
+            else rcs
+        )
         stc_factor = max(0.05, 1.0 - self._stc * math.exp(-r_m / 2.5))
         ftc_factor = max(0.05, 1.0 - 0.8 * self._ftc) if is_clutter else max(0.2, 1.0 - 0.25 * self._ftc)
-        return rcs * self._gain * stc_factor * ftc_factor
+        return phys_rcs * self._gain * stc_factor * ftc_factor
 
     def _next_replay_chunk_locked(self) -> bytes:
         data = self._replay_data
@@ -1134,6 +1350,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--replay", default=None, dest="replay_file")
     p.add_argument("--drop-rate", type=float, default=0.0)
     p.add_argument("--chunk-jitter", action="store_true")
+    p.add_argument("--realistic", action="store_true", help="启用 R^-4/Swerling/遮挡/多径真实雷达物理")
+    p.add_argument("--rain-mmh", type=float, default=0.0)
+    p.add_argument("--noise-level", type=float, default=0.12)
+    p.add_argument("--swerling", type=int, default=1, choices=(0, 1, 3))
     return p
 
 
@@ -1157,6 +1377,10 @@ def main(argv: list[str] | None = None) -> int:
         backlash_deg=args.backlash_deg,
         car_speed=args.car_speed,
         replay_file=args.replay_file,
+        realistic_physics=args.realistic,
+        rain_mmh=args.rain_mmh,
+        noise_level=args.noise_level,
+        swerling_case=args.swerling,
     )
     stop_flag = threading.Event()
 

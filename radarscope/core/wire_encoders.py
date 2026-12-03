@@ -357,32 +357,43 @@ def encode_navico_control(
 def _parse_text_command(text: str, raw: bytes) -> dict:
     tokens = text.strip().split()
     if not tokens:
-        return {"cmd": "", "args": [], "params": {}, "raw": raw}
+        return {"cmd": "", "args": [], "params": {}, "kv": {}, "raw": raw}
     cmd = tokens[0]
     args = tokens[1:]
     params: dict[str, float] = {}
+    kv: dict[str, str] = {}
     idx = 0
     is_set = cmd.upper() == "SET"
     while idx < len(args):
         tok = args[idx]
         if "=" in tok:
             k, v = tok.split("=", 1)
+            key_l = k.strip().lower()
+            val_s = v.strip()
+            kv[key_l] = val_s
             try:
-                params[k.strip().lower()] = float(v)
+                num = float(val_s)
+                if math.isfinite(num):
+                    params[key_l] = num
             except ValueError:
                 pass
             idx += 1
         elif is_set and idx + 1 < len(args):
+            key_l = tok.lower()
+            val_s = args[idx + 1]
+            kv[key_l] = val_s
             try:
-                params[tok.lower()] = float(args[idx + 1])
-                idx += 2
-                continue
+                num = float(val_s)
+                if math.isfinite(num):
+                    params[key_l] = num
+                    idx += 2
+                    continue
             except ValueError:
                 pass
             idx += 1
         else:
             idx += 1
-    return {"cmd": cmd, "args": args, "params": params, "raw": raw}
+    return {"cmd": cmd, "args": args, "params": params, "kv": kv, "raw": raw}
 
 
 def _parse_navico_command(raw: bytes) -> dict:

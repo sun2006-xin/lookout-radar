@@ -25,6 +25,17 @@ from radarscope.core.transport import FileTransport, parse_spec
 from radarscope.drivers.ld2450 import _decode_sign_magnitude
 
 PASS = 0
+_QT_APP_REF: object | None = None
+
+
+def _ensure_qt_app():
+    """持有模块级 QApplication 引用，防止局部 _app 销毁时触发 PyQt5/SIP C++ 悬挂释放。"""
+    global _QT_APP_REF
+    from PyQt5.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    _QT_APP_REF = app
+    return app
 
 
 def ok(name: str) -> None:
@@ -788,10 +799,9 @@ def test_waterfall_projection() -> None:
     import os
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PyQt5.QtWidgets import QApplication
     from radarscope.ui.waterfall import WaterfallWidget
 
-    app = QApplication.instance() or QApplication([])
+    app = _ensure_qt_app()
     wf = WaterfallWidget()
     wf.set_range(20.0)
     for step in range(8):
@@ -1118,11 +1128,11 @@ def test_map_geolocate_and_provider() -> None:
 def test_statusbar_and_map_dialog() -> None:
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PyQt5.QtWidgets import QApplication, QSizePolicy
+    from PyQt5.QtWidgets import QSizePolicy
     from radarscope.ui.extra import MapLocationDialog
     from radarscope.ui.mainwindow import MainWindow
 
-    _app = QApplication.instance() or QApplication([])
+    _app = _ensure_qt_app()
     w = MainWindow()
     assert w.status_left.minimumWidth() == 0
     assert w.status_left.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
@@ -5536,6 +5546,103 @@ def test_stage3_ew_deception_sil_and_high_throughput() -> None:
     ok("Stage 3 S3-4：外部多站异步电子战欺骗 SIL 闭环与 2000 目标高通量 UI 基准")
 
 
+def test_realistic_sim_physics_and_event_injection() -> None:
+    """高保真雷达物理内核（R^-4/Swerling/遮挡/多径/热噪）与动态故障/事件注入闭环测试。"""
+    import math
+    import random
+    from radarscope.core.driver import available_drivers
+    from radarscope.core.sim_physics import (
+        RealisticPhysicsConfig,
+        multipath_ghost_scatterers,
+        radar_eq_swerling_energy,
+        ray_occluded_by_walls,
+        sample_thermal_false_alarms,
+    )
+    from radarscope.core.wire_encoders import parse_host_command
+    from tools.hardware_sim import HardwareSimServer
+
+    walls = [(0.0, 3.0, 0.0, 0.6)]
+    assert ray_occluded_by_walls(0.05, 5.5, walls, obstacle_radius=0.45) is True
+    assert ray_occluded_by_walls(2.2, 5.5, walls, obstacle_radius=0.45) is False
+
+    ghosts = multipath_ghost_scatterers(
+        [(1, 0.5, 4.2, 0.0, 0.1, -0.2, 0.9)],
+        walls,
+        range_max=12.0,
+    )
+    assert len(ghosts) == 1 and math.hypot(ghosts[0][1], ghosts[0][2]) > 3.0
+
+    cfg = RealisticPhysicsConfig(enabled=True, swerling_case=1, rain_mmh=30.0, noise_level=0.35)
+    rng = random.Random(42)
+    e_near = radar_eq_swerling_energy(1.8, 1.0, 12.0, cfg, random.Random(7))
+    e_far = radar_eq_swerling_energy(9.5, 1.0, 12.0, cfg, random.Random(7))
+    assert e_near > e_far * 4.0, f"应符合 R^-4 与雨衰衰减: near={e_near}, far={e_far}"
+
+    fa = sample_thermal_false_alarms(0.5, 12.0, 120.0, cfg, rng, max_fa=5)
+    assert all(len(pt) == 3 for pt in fa)
+
+    parsed_fault = parse_host_command(b"INJECT FAULT kind=crc_burst count=4\n")
+    assert parsed_fault["cmd"] == "INJECT"
+    assert parsed_fault["kv"].get("kind") == "crc_burst"
+    assert parsed_fault["params"].get("count") == 4.0
+
+    srv = HardwareSimServer(
+        protocol="mcu_servo",
+        transport="tcp",
+        port=0,
+        rate_hz=40.0,
+        realistic_physics=True,
+        rain_mmh=10.0,
+        noise_level=0.15,
+    )
+    srv.start()
+    drv = available_drivers()["mcu_servo"]()
+    try:
+        drv.open(endpoint=f"tcp://127.0.0.1:{srv.bound_port}")
+        drv.set_control(
+            raw=(
+                b"INJECT TARGET x=1.2 y=4.0 vx=0.1 vy=0.2 rcs=0.95\n"
+                b"INJECT CLUTTER x=-1.1 y=3.2 rcs=0.75\n"
+                b"SET BACKLASH 2.5\n"
+                b"SET PHYSICS enabled=1 swerling=3 rain=25 noise=0.25\n"
+            )
+        )
+        good_frames = 0
+        last_bad = 0
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and good_frames < 5:
+            fr = drv.read()
+            if fr is not None:
+                good_frames += 1
+                m = fr.meta or {}
+                last_bad = max(last_bad, int(m.get("bad_frames", m.get("bad", 0)) or 0))
+        assert good_frames >= 5, f"正常收帧不足: {good_frames}"
+
+        bad_before = max(last_bad, int(getattr(drv, "_bad", 0) or 0))
+        fault_before = int(srv.stats().get("fault_injected", 0)) if hasattr(srv, "stats") else int(srv._fault_injected_frames)
+        drv.set_control(raw=b"INJECT FAULT kind=crc_burst count=4\n")
+        deadline = time.monotonic() + 2.5
+        bad_now = bad_before
+        fault_now = fault_before
+        good_after = good_frames
+        while time.monotonic() < deadline and (bad_now == bad_before or fault_now == fault_before or good_after < good_frames + 2):
+            fr = drv.read()
+            fault_now = int(srv._fault_injected_frames)
+            bad_now = max(bad_now, int(getattr(drv, "_bad", 0) or 0))
+            if fr is not None:
+                good_after += 1
+                m = fr.meta or {}
+                bad_now = max(bad_now, int(m.get("bad_frames", m.get("bad", 0)) or 0))
+        assert fault_now > fault_before, "注入 CRC 故障后仿真台应执行损坏发包"
+        assert bad_now > bad_before, f"注入 CRC 故障后驱动应检出坏帧: before={bad_before}, now={bad_now}"
+        assert good_after >= good_frames + 2, "故障脉冲结束后应自动恢复正常收帧"
+    finally:
+        drv.close()
+        srv.stop()
+
+    ok("高保真雷达物理内核与动态事件/故障注入端到端闭环")
+
+
 def test_architecture_layer_ast_guard() -> None:
     """全仓 AST 分层门禁：core/ 零 PyQt5，ui/ 零 serial 与 struct.unpack。"""
     import ast
@@ -5618,6 +5725,7 @@ def main() -> int:
                test_stage3_marine_spoke_and_sil,
                test_stage3_asterix_full_and_adsb_beast,
                test_stage3_ew_deception_sil_and_high_throughput,
+               test_realistic_sim_physics_and_event_injection,
                test_architecture_layer_ast_guard):
         fn()
     print(f"\n全部通过：{PASS} 组")
