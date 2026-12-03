@@ -572,7 +572,7 @@ class MainWindow(ConnectionController, ExportController,
             m_btn_ew.addAction(jt, lambda _c=False, k=jk: self._set_jam_mode(k))
         scene_btn_menu.addAction("打开电子战详细参数弹窗…", self._open_sim_station)
         self.btn_scene.setMenu(scene_btn_menu)
-        tb.addWidget(self.btn_scene)
+        self._act_btn_scene = tb.addWidget(self.btn_scene)
 
         self.btn_lock = QPushButton("点目标锁定")
         self.btn_lock.setCheckable(True)
@@ -1119,7 +1119,9 @@ class MainWindow(ConnectionController, ExportController,
             self.dock_scope.raise_()
             if hasattr(self, "link_console"):
                 self.link_console.set_sim_section_visible(False)
-            if hasattr(self, "btn_scene"):
+            if hasattr(self, "_act_btn_scene"):
+                self._act_btn_scene.setVisible(bool(self.sim_station.active()))
+            elif hasattr(self, "btn_scene"):
                 self.btn_scene.setVisible(bool(self.sim_station.active()))
         self._update_source_pill()
 
@@ -2063,6 +2065,8 @@ class MainWindow(ConnectionController, ExportController,
             bad_cnt = int(link_meta.get("bad_frames", link_meta.get("bad", 0)) or 0)
             resync_cnt = int(link_meta.get("resyncs", link_meta.get("resync_count", 0)) or 0)
             rx_bps = float(link_meta.get("rx_bps", getattr(self.driver, "rx_bps", 0.0)) or 0.0)
+            if rx_bps <= 0.0:
+                rx_bps = float(getattr(getattr(self.driver, "_tr", None), "rx_bps", 0.0) or 0.0)
             cmd_st = str(link_meta.get("cmd_status", "") or "")
             self.link_console.update_telemetry(
                 rx_bps=rx_bps,

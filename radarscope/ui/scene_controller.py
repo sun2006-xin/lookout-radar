@@ -120,7 +120,11 @@ class SceneAndMapController:
             act_j.setChecked(True)
         if hasattr(self, "btn_scene"):
             on = self.sim_station.active()
-            self.btn_scene.setVisible(bool(on))
+            act_bs = getattr(self, "_act_btn_scene", None)
+            if act_bs is not None:
+                act_bs.setVisible(bool(on))
+            else:
+                self.btn_scene.setVisible(bool(on))
             self.btn_scene.blockSignals(True)
             self.btn_scene.setChecked(on)
             self.btn_scene.blockSignals(False)

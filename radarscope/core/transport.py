@@ -82,6 +82,9 @@ class Transport(ABC):
         self._rec_bytes = 0
         self._rec_last_flush = time.monotonic()
         self._rx_ring = bytearray()
+        self._bps_t0 = time.monotonic()
+        self._bps_bytes = 0
+        self._rx_bps_val = 0.0
         self._line_buf = bytearray()
 
     # ---- 子类实现 ----
@@ -175,10 +178,30 @@ class Transport(ABC):
         with self._rec_lock:
             return bytes(self._rx_ring[-cap:])
 
+    @property
+    def rx_bps(self) -> float:
+        """滚动 1 秒窗口实测接收速率（B/s）。"""
+        now = time.monotonic()
+        with self._rec_lock:
+            dt = now - self._bps_t0
+            if dt >= 2.0 and self._bps_bytes == 0:
+                self._rx_bps_val = 0.0
+                self._bps_t0 = now
+            return float(self._rx_bps_val)
+
     def _record(self, data: bytes) -> None:
         if not data:
             return
+        now = time.monotonic()
         with self._rec_lock:
+            self._bps_bytes += len(data)
+            dt_bps = now - self._bps_t0
+            if dt_bps >= 0.8:
+                self._rx_bps_val = self._bps_bytes / max(0.05, dt_bps)
+                self._bps_bytes = 0
+                self._bps_t0 = now
+            elif self._rx_bps_val <= 0.0 and dt_bps >= 0.05:
+                self._rx_bps_val = self._bps_bytes / dt_bps
             if len(data) >= 512:
                 self._rx_ring[:] = data[-512:]
             else:
@@ -189,7 +212,6 @@ class Transport(ABC):
                 self._rec.write(data)
                 self._rec_bytes += len(data)
                 self._rec_buf_n += len(data)
-                now = time.monotonic()
                 if self._rec_buf_n >= 4096 or (now - self._rec_last_flush) >= 1.0:
                     self._rec.flush()
                     self._rec_buf_n = 0
