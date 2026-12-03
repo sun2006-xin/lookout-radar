@@ -5710,6 +5710,68 @@ def test_host_watchdog_raw_capture_and_export() -> None:
     ok("上位机链路看门狗、HEX/ASCII 监视、在线 .bin 抓包与航迹 CSV 导出闭环")
 
 
+def test_lab_workspace_widget() -> None:
+    """Task 3: 仿真实验室与拓展中心工作区组件（发包/物理调控/事件注入/孪生入口）测试。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from radarscope.ui.labworkspace import LabWorkspaceWidget
+
+    app = _ensure_qt_app()
+    lab = LabWorkspaceWidget()
+    lab.resize(980, 720)
+    lab.show()
+    app.processEvents()
+
+    launches: list[tuple[str, int, dict]] = []
+    cmds: list[str] = []
+    scenarios: list[tuple[str, str]] = []
+    tools_opened: list[str] = []
+    back_hits: list[bool] = []
+
+    lab.launchSimRequested.connect(lambda p, port, opts: launches.append((p, port, opts)))
+    lab.simCommandRequested.connect(cmds.append)
+    lab.scenarioLaunchRequested.connect(lambda d, s: scenarios.append((d, s)))
+    lab.openToolRequested.connect(tools_opened.append)
+    lab.switchToHostRequested.connect(lambda: back_hits.append(True))
+
+    lab.sp_port.setValue(9321)
+    lab.sp_rain.setValue(25.0)
+    lab.btn_launch_sim.click()
+    assert len(launches) == 1
+    proto, port, opts = launches[0]
+    assert port == 9321 and opts.get("realistic") is True and abs(opts.get("rain_mmh", 0.0) - 25.0) < 1e-6
+
+    lab.btn_apply_physics.click()
+    assert "SET PHYSICS" in cmds[-1] and "rain=25.0" in cmds[-1]
+
+    lab.btn_inject_target.click()
+    assert cmds[-1].startswith("INJECT TARGET ")
+
+    lab.btn_inject_clutter.click()
+    assert cmds[-1].startswith("INJECT CLUTTER ")
+
+    lab.btn_inject_crc.click()
+    assert cmds[-1] == "INJECT FAULT kind=crc_burst count=5"
+
+    lab.scenario_buttons[0].click()
+    assert len(scenarios) == 1
+
+    lab.btn_open_ew.click()
+    assert tools_opened == ["ew"]
+
+    lab.btn_back_host.click()
+    assert back_hits == [True]
+
+    lab.set_sim_status("运行中 · tcp://127.0.0.1:9321", running=True)
+    assert "9321" in lab.lbl_sim_state.text()
+
+    pm = lab.grab()
+    assert not pm.isNull() and pm.width() > 0 and pm.height() > 0
+    lab.close()
+
+    ok("Task 3: 仿真实验室工作区组件与事件/物理指令生成验证")
+
+
 def test_architecture_layer_ast_guard() -> None:
     """全仓 AST 分层门禁：core/ 零 PyQt5，ui/ 零 serial 与 struct.unpack。"""
     import ast
@@ -5794,6 +5856,7 @@ def main() -> int:
                test_stage3_ew_deception_sil_and_high_throughput,
                test_realistic_sim_physics_and_event_injection,
                test_host_watchdog_raw_capture_and_export,
+               test_lab_workspace_widget,
                test_architecture_layer_ast_guard):
         fn()
     print(f"\n全部通过：{PASS} 组")
