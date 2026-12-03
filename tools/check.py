@@ -57,7 +57,7 @@ def main() -> int:
     print(f"    {'通过' if ok else '失败'}")
     results.append(("编译", ok))
 
-    ok, _, _ = run("2/4 单元测试", [py, str(ROOT / "tests" / "test_core.py")])
+    ok, _, _ = run("2/4 单元测试", [py, "-u", "-X", "faulthandler", str(ROOT / "tests" / "test_core.py")])
     results.append(("单元测试", ok))
 
     ok, _, _ = run("3/4 链路自检", [py, str(ROOT / "tools" / "selftest.py")])

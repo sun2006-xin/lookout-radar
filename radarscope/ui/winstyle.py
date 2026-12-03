@@ -99,20 +99,30 @@ def install_dialog_titlebar(theme_getter):
     from PyQt5.QtWidgets import QApplication, QDialog
     from .theme import is_dark_theme
 
+    app = QApplication.instance()
+    if app is None:
+        return None
+
     class _Filter(QObject):
+        def __init__(self, parent, getter) -> None:
+            super().__init__(parent)
+            self._theme_getter = getter
+
         def eventFilter(self, obj, ev):
-            if ev.type() == QEvent.Show and isinstance(obj, QDialog):
+            if ev is not None and ev.type() == QEvent.Show and isinstance(obj, QDialog):
                 try:
-                    enable_dark_titlebar(int(obj.winId()), is_dark_theme(theme_getter()))
+                    enable_dark_titlebar(int(obj.winId()), is_dark_theme(self._theme_getter()))
                 except Exception:
                     pass
             return False
 
-    app = QApplication.instance()
-    if app is None:
-        return None
-    f = _Filter()
+    existing = getattr(app, "_lookout_dlg_filter", None)
+    if existing is not None:
+        existing._theme_getter = theme_getter
+        return existing
+    f = _Filter(app, theme_getter)
     app.installEventFilter(f)
+    setattr(app, "_lookout_dlg_filter", f)
     return f
 
 
@@ -172,7 +182,8 @@ def apply_modern_style(app) -> None:
                 return
             super().drawPrimitive(element, option, painter, widget)
 
-    app.setStyle(_ModernControlStyle(base))
+    style = _ModernControlStyle(base)
+    app.setStyle(style)
     from PyQt5.QtGui import QFont
 
     f = QFont()
@@ -182,3 +193,4 @@ def apply_modern_style(app) -> None:
     f.setStyleStrategy(QFont.PreferAntialias)
     app.setFont(f)
     setattr(app, "_lookout_modern_style", True)
+    setattr(app, "_lookout_modern_style_obj", style)

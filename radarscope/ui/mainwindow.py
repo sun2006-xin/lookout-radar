@@ -996,7 +996,11 @@ class MainWindow(ConnectionController, ExportController,
         self.setWindowIcon(make_app_icon())
         # 对话框标题栏统一跟随主题（新增对话框不用再单独处理）
         self._dlg_filter = install_dialog_titlebar(lambda: self._theme)
-        QTimer.singleShot(0, self._apply_native_style)
+        self._native_style_timer = QTimer(self)
+        self._native_style_timer.setSingleShot(True)
+        self._native_style_timer.setInterval(0)
+        self._native_style_timer.timeout.connect(self._apply_native_style)
+        self._native_style_timer.start()
 
     # ================================================================== #
     # 设置持久化
@@ -2347,7 +2351,8 @@ class MainWindow(ConnectionController, ExportController,
 
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
-        QTimer.singleShot(0, self._apply_native_style)
+        if hasattr(self, "_native_style_timer"):
+            self._native_style_timer.start()
 
     def _open_link_dialog(self) -> None:
         dlg = LinkDialog(self.endpoint_combo.currentText().strip(), self)
@@ -2415,6 +2420,8 @@ class MainWindow(ConnectionController, ExportController,
         self._save()
         if hasattr(self, "_watchdog_timer"):
             self._watchdog_timer.stop()
+        if hasattr(self, "_native_style_timer"):
+            self._native_style_timer.stop()
         if getattr(self, "_sim_dlg", None) is not None:
             self._sim_dlg.close()
         self._want_connect = False

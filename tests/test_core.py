@@ -5538,6 +5538,8 @@ def test_stage3_ew_deception_sil_and_high_throughput() -> None:
                     w.close()
                 except Exception:
                     pass
+        if _app is not None:
+            _app.processEvents()
 
     ppi_src = (Path(__file__).resolve().parents[1] / "radarscope" / "ui" / "ppi.py").read_text(encoding="utf-8")
     assert "rgb == (150, 162, 178)" not in ppi_src, "ppi.py 不应依赖魔术 RGB 区分试探航迹"
@@ -5705,6 +5707,7 @@ def test_host_watchdog_raw_capture_and_export() -> None:
             w.driver = None
     finally:
         w.close()
+        app.processEvents()
         srv.stop()
 
     ok("上位机链路看门狗、HEX/ASCII 监视、在线 .bin 抓包与航迹 CSV 导出闭环")
@@ -5768,6 +5771,7 @@ def test_lab_workspace_widget() -> None:
     pm = lab.grab()
     assert not pm.isNull() and pm.width() > 0 and pm.height() > 0
     lab.close()
+    app.processEvents()
 
     ok("Task 3: 仿真实验室工作区组件与事件/物理指令生成验证")
 
