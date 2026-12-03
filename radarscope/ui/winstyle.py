@@ -88,6 +88,69 @@ def make_app_icon() -> QIcon:
     return icon
 
 
+def install_wheel_guard(app=None):
+    """全局屏蔽未按 Ctrl 的鼠标滚轮误触参数跳变，并把滚轮透传给外层滚动容器。"""
+    from PyQt5.QtCore import QEvent, QObject
+    from PyQt5.QtWidgets import (
+        QAbstractSpinBox,
+        QApplication,
+        QComboBox,
+        QDial,
+        QLineEdit,
+        QScrollArea,
+        QSlider,
+    )
+
+    target_app = app if app is not None else QApplication.instance()
+    if target_app is None:
+        return None
+    existing = getattr(target_app, "_lookout_wheel_filter", None)
+    if existing is not None:
+        return existing
+
+    class _WheelGuardFilter(QObject):
+        def eventFilter(self, obj, ev):
+            if ev is None or ev.type() != QEvent.Wheel:
+                return False
+            if ev.modifiers() & Qt.ControlModifier:
+                return False
+            ctrl = obj
+            if isinstance(ctrl, QLineEdit) and isinstance(ctrl.parent(), (QAbstractSpinBox, QComboBox)):
+                ctrl = ctrl.parent()
+            if not isinstance(ctrl, (QAbstractSpinBox, QComboBox, QSlider, QDial)):
+                return False
+            if isinstance(ctrl, QComboBox):
+                try:
+                    view = ctrl.view()
+                    if view is not None and view.isVisible():
+                        return False
+                except Exception:
+                    pass
+            anc = ctrl.parentWidget()
+            while anc is not None:
+                if isinstance(anc, QScrollArea):
+                    vsb = anc.verticalScrollBar()
+                    hsb = anc.horizontalScrollBar()
+                    dy = ev.angleDelta().y()
+                    dx = ev.angleDelta().x()
+                    if vsb is not None and vsb.maximum() > vsb.minimum() and dy != 0:
+                        step = max(24, int(vsb.singleStep()) * 2)
+                        vsb.setValue(int(round(vsb.value() - (dy / 120.0) * step)))
+                    elif hsb is not None and hsb.maximum() > hsb.minimum() and dx != 0:
+                        step = max(24, int(hsb.singleStep()) * 2)
+                        hsb.setValue(int(round(hsb.value() - (dx / 120.0) * step)))
+                    ev.accept()
+                    return True
+                anc = anc.parentWidget()
+            ev.accept()
+            return True
+
+    wf = _WheelGuardFilter(target_app)
+    target_app.installEventFilter(wf)
+    setattr(target_app, "_lookout_wheel_filter", wf)
+    return wf
+
+
 def install_dialog_titlebar(theme_getter):
     """让所有对话框的标题栏都跟随当前主题。
 
@@ -102,6 +165,7 @@ def install_dialog_titlebar(theme_getter):
     app = QApplication.instance()
     if app is None:
         return None
+    install_wheel_guard(app)
 
     class _Filter(QObject):
         def __init__(self, parent, getter) -> None:
@@ -184,6 +248,7 @@ def apply_modern_style(app) -> None:
 
     style = _ModernControlStyle(base)
     app.setStyle(style)
+    install_wheel_guard(app)
     from PyQt5.QtGui import QFont
 
     f = QFont()

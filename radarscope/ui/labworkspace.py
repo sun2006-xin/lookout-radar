@@ -160,10 +160,10 @@ class LabWorkspaceWidget(QWidget):
         self.btn_sim_reset.clicked.connect(self._reset_simulation)
         ctrl_lay.addWidget(self.btn_sim_reset)
 
-        self.btn_sim_toggle = QPushButton("⏸ 暂停")
+        self.btn_sim_toggle = QPushButton("▶ 开始仿真")
         self.btn_sim_toggle.setObjectName("primaryBtn")
         self.btn_sim_toggle.setCheckable(True)
-        self.btn_sim_toggle.setChecked(True)
+        self.btn_sim_toggle.setChecked(False)
         self.btn_sim_toggle.clicked.connect(self._on_toggle_sim)
         ctrl_lay.addWidget(self.btn_sim_toggle)
 
@@ -190,7 +190,7 @@ class LabWorkspaceWidget(QWidget):
         self.sim_ppi.setMinimumSize(280, 280)
         self.sim_ppi.set_empty_hint(
             "仿真雷达已就绪",
-            "正在加载场景或点击右上角「▶ 运行仿真」· 支持 Shift+左键在屏上直接点放目标",
+            "选择雷达体制与场景后点击右上角「▶ 开始仿真」，\n或直接点击右侧「一键典型仿真场景」按钮立即演练（支持 Shift+左键点放目标）。",
         )
         self.sim_ppi.simTargetInjectRequested.connect(self._on_ppi_inject)
         pl.addWidget(self.sim_ppi)
@@ -536,7 +536,7 @@ class LabWorkspaceWidget(QWidget):
             w.set_palette(key)
 
     def set_page_active(self, active: bool) -> None:
-        """切换离开 Page 2 时自动节流暂停后台计时器，切入 Page 2 时立即恢复仿真。"""
+        """切换离开 Page 2 时自动节流暂停后台计时器，切入 Page 2 时仅在已启动状态恢复仿真。"""
         if active and self.btn_sim_toggle.isChecked():
             self._sim_running = True
             self._sim_timer.start()
@@ -545,7 +545,7 @@ class LabWorkspaceWidget(QWidget):
             self._sim_running = False
             self._sim_timer.stop()
 
-    def apply_scenario(self, drv_id: str, sc_id: str) -> None:
+    def apply_scenario(self, drv_id: str, sc_id: str, *, auto_start: bool = True) -> None:
         """直接在 Page 2 仿真雷达加载指定数字孪生与战术/物理场景。"""
         prof = SCENARIO_PROFILES.get(sc_id, {})
         want_drv = str(prof.get("sim_driver") or drv_id or "sim")
@@ -556,6 +556,9 @@ class LabWorkspaceWidget(QWidget):
             self.sim_view_tabs.setCurrentWidget(self.sim_rd)
         else:
             self.sim_view_tabs.setCurrentWidget(self.sim_ascope)
+        if auto_start and not self.btn_sim_toggle.isChecked():
+            self.btn_sim_toggle.setChecked(True)
+            self._on_toggle_sim(True)
         self.scenarioLaunchRequested.emit(want_drv, sc_id)
 
     def _on_twin_combo_changed(self) -> None:
@@ -566,7 +569,7 @@ class LabWorkspaceWidget(QWidget):
     def _on_scenario_combo_changed(self) -> None:
         did = str(self.cb_twin.currentData() or "sim")
         sc = str(self.cb_scenario.currentData() or "patrol")
-        self.apply_scenario(did, sc)
+        self.apply_scenario(did, sc, auto_start=self.btn_sim_toggle.isChecked())
 
     def _load_twin_driver(self, drv_id: str, sc_id: str) -> None:
         if self._sim_drv is not None:
@@ -647,6 +650,8 @@ class LabWorkspaceWidget(QWidget):
         self._fps_count = 0
         if self.btn_sim_toggle.isChecked():
             self._step_simulation()
+        else:
+            self.lbl_sim_fps.setText("待机 · 0 目标")
 
     def _on_sim_range_changed(self, val: float) -> None:
         rmax = max(0.5, float(val))
@@ -666,12 +671,15 @@ class LabWorkspaceWidget(QWidget):
 
     def _on_toggle_sim(self, running: bool) -> None:
         self._sim_running = bool(running)
-        self.btn_sim_toggle.setText("⏸ 暂停" if running else "▶ 运行")
+        self.btn_sim_toggle.setText("⏸ 暂停仿真" if running else "▶ 开始仿真")
         if running:
+            self._last_step_t = time.monotonic()
             self._sim_timer.start()
             self._step_simulation()
         else:
             self._sim_timer.stop()
+            if not self.sim_ppi._has_drawn_frame:
+                self.lbl_sim_fps.setText("待机 · 0 目标")
 
     def _reset_simulation(self) -> None:
         did = str(self.cb_twin.currentData() or "sim")

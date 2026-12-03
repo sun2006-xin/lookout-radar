@@ -146,14 +146,14 @@
 | `statsdialog.py` | 统计分析：KPI / 活动量图 / 告警汇总 / 事件检索 | 少于 2 个时间桶要提示"数据太少"，别画成整块色块 |
 | `linkdialog.py` | 连接设置：串口枚举（识别 CH340/CP210x）、BLE 扫描、TCP/UDP、文件回放、Hex/ASCII 原始流窥视 | `测试连接` 走 **QTimer 20ms 非阻塞轮询**，按钮再点即停；`closeEvent` 收尾别把端口留后台 |
 | `linkconsole.py` | **链路与 MCU 协议控制台 Dock**：实时链路遥测（FPS/Rx/Good-Bad/Resyncs）、心跳断流看门狗、HEX/ASCII 原始字节流监视、在线 `.bin` 抓包、航迹 CSV 导出、当前帧 `meta` 语义树、TX 下行与 `SweepCalib`/`world_frame` | `LinkConsoleWidget`；严格与底层串口/解包隔离，通过信号与主窗口/控制器通信 |
-| `labworkspace.py` | **Page 2 仿真与拓展工作台**：独立数字孪生雷达显控工作站（专属 `PPIWidget` + `A显/航迹/B显/RD/RHI` + `ElectronicStation`/`Tracker` 闭环）、3-Tab 右侧控制台（场景与电子战 / 物理衰落与事件注入 / 外部 Socket 联调与拓展）及画布 `Shift+点击` 直接投放目标 | `LabWorkspaceWidget`；完全独立运行与调参，不跳回 Page 1；仅外部 Socket HIL 台显式按需接入 Page 1 |
+| `labworkspace.py` | **Page 2 仿真与拓展工作台**：独立数字孪生雷达显控工作站（专属 `PPIWidget` + `A显/航迹/B显/RD/RHI` + `ElectronicStation`/`Tracker` 闭环，默认静态待机不自跑，需显式开始或点场景启动）、3-Tab 右侧控制台（场景与电子战 / 物理衰落与事件注入 / 外部 Socket 联调与拓展）及画布 `Shift+点击` 直接投放目标 | `LabWorkspaceWidget`；完全独立运行与调参，不跳回 Page 1；仅外部 Socket HIL 台显式按需接入 Page 1 |
 | `rulesdialog.py` | 告警规则编辑器 | 与 `alarm.py` 的序列化配套 |
 | `sensorsdialog.py` | 多站布站配置 → `sensors.json` | 朝向/视场写错会让融合整体偏 |
 | `calibrationwizard.py` | 标定向导：采集 → 计算 → 写入 | 对应 `core/calibration.py` |
 | `pluginsdialog.py` | 插件管理（含琥珀色"任意代码"警示） | `reloaded` 信号通知主窗口 |
 | `extra.py` | 小配置对话框：`ControlDialog`（增益/STC/FTC）、`AisDialog`（端口+经纬度）、`MapLocationDialog`（地图图源+IP自动定位+手动经纬度） | 设备不支持下行控制时**控件置灰并说明原因**；IP 自动定位走后台线程 |
 | `maplayer.py` | 瓦片拼图 + 后台 `_Fetcher` 线程 | `stop()` 会 `requestInterruption()`；地图按 `-heading` 反向旋转对齐雷达 |
-| `winstyle.py` | Windows 标题栏深浅色（DWM）+ 代码生成图标 + 全局对话框标题栏跟随 | `enable_dark_titlebar()` 属性号 **20/19 都试**；`install_dialog_titlebar()` 是应用级事件过滤器（QDialog 是独立原生窗口） |
+| `winstyle.py` | Windows 标题栏深浅色（DWM）+ 代码生成图标 + 全局对话框标题栏跟随 + 全局鼠标滚轮防误触保护 | `enable_dark_titlebar()` 属性号 **20/19 都试**；`install_dialog_titlebar()` 与 `install_wheel_guard()`（屏蔽未按 `Ctrl` 时的 SpinBox/Combo/Slider 滚轮跳变并透传外层滚动条） |
 | `simdialog.py` | 模拟电子站组件与对话框：`SimStationWidget` / `SimStationDialog`（可独立弹出或停靠右边栏） | 对应 `core/sim_targets.py`；支持实时修改与 `patrol/marine/automotive/drone` 联动配置 |
 | `zonespanel.py` | 可停靠「防区与滤波快速台」：`ZonesOpsWidget`（3D Kalman/IMM、M/N 起批、防区列表与画布标定开关） | 与 `ppi.py` 顶点拖拽/扇区旋转实时双向同步 |
 | `missiondialog.py` | 一体化任务包回放与离线重算对比对话框：`MissionCompareDialog` + `_CurveChart` | 对比基准 vs 优选 CFAR/杂波/滤波参数，并支持一键载入主窗口回放 |

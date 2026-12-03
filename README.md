@@ -2,16 +2,16 @@
 
 <img src="assets/logo.png" width="112" alt="瞭望 Lookout">
 
-# 瞭望 · Lookout
+# 瞭望 · Lookout v2.0
 
-**通用雷达显控台 · 多传感器融合 · 算法评测与教学仿真上位机**
+**双工作台架构通用雷达上位机 · 嵌入式硬件真端口解析 · 物理级仿真与算法评测平台**
 
 [![Release](https://img.shields.io/github/v/release/sun2006-xin/lookout-radar?color=2563eb&label=Release)](https://github.com/sun2006-xin/lookout-radar/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-16a34a.svg)](LICENSE)
 [![CI](https://github.com/sun2006-xin/lookout-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/sun2006-xin/lookout-radar/actions/workflows/ci.yml)
 
-支持 **24G/77G 毫米波雷达 · 2D/3D 激光雷达 · 超声波 · NMEA 航海雷达 · BLE 设备 · 零代码自定义协议**。<br>
-一个上位机覆盖从 **「焊好板子插上看看回波」** 到 **「CA/GO/OS-CFAR 检测 · GNN 3D 航迹跟踪 · 多站融合 · 电子战教学 · 任务包复盘」** 的完整闭环。
+支持 **30 个注册驱动 / 20 套实测硬件协议 · 24G/77G 毫米波 · 2D/3D 激光雷达 · 超声波 · NMEA/Navico 航海雷达 · ASTERIX/ADS-B · 零代码协议适配**。<br>
+软件采用严格的 **「上位机归上位机，仿真归仿真」双工作台架构**：Page 1 专注真实嵌入式雷达串口/网口/BLE 高可靠接入、字节流窥视、`.bin` 抓包与标定；Page 2 自带独立数字孪生雷达显控与真实物理传播实验室（`R⁻⁴`、Swerling 0~4、射线遮挡、二跳多径、降雨衰减、电子战对抗与外部 Socket HIL 发包），互不干扰、不自动自跑。
 
 | 日常纯净显控（浅色专业主题） | 低空无人机 3D RHI / IMM 防护（深色战术） | 电子战抗干扰与烧穿演练（停靠控制台） |
 | :---: | :---: | :---: |
@@ -31,7 +31,10 @@
 
 1. **协议封装在驱动与编解码层**：串口、TCP、UDP、BLE 与 `.rad` 文件回放统一收敛在 `transport.py` + `codec.py`，所有硬件与仿真驱动只需输出统一数据契约（`Capabilities` + `RadarFrame` + `Target`）。
 2. **界面按设备能力自动裁剪**：界面不认识具体型号，只看设备能力声明——没有多普勒不显示 RD 图，没有俯仰角不占 RHI 高度空间，支持单点、扇区、全向、脉冲多普勒与多站融合形态自由切换。
-3. **日常显控与专项工作台按需展开**：日常使用保持纯净经典的雷达显控布局；切换到航海避碰、低空无人机或电子战演练时，自动展开对应停靠面板与推荐检测滤波参数，点击顶栏 **「返回日常雷达」** 即可一键还原。
+3. **双工作台完全独立隔离**：
+   - **Page 1 `📡 嵌入式雷达上位机`**：启动默认停留「实测模块」待机与空态接线引导，屏蔽内嵌模拟演示项与场景菜单；聚焦 `LinkConsoleWidget` 实时链路遥测（FPS / Rx / Good-Bad / Resyncs）、5s 断流看门狗、HEX/ASCII 原始字节流监视、在线 `.bin` 抓包、航迹 CSV 导出、TX 下行指令与 `SweepCalib` / 载体位姿标定。
+   - **Page 2 `🧪 仿真与拓展工作台`**：内置专属仿真雷达显控（独立 `PPI` + `A显/航迹/B显/RD/3D RHI`）与右侧三页签工作室（**场景与电子战** / **物理与事件注入** / **外部协议联调 / 拓展**），打开后默认待机不自跑，点击 **「▶ 开始仿真」** 或一键场景卡片即可直接在 Page 2 原地演练，支持在画布上 `Shift+左键` 直接投放运动目标。
+4. **工程级防误触操作**：全局鼠标滚轮防跳变保护，普通上下滑动只平滑滚动工作台面板，不会误改SpinBox数值或下拉驱动/场景选择（按住 `Ctrl + 滚轮` 才允许滚轮微调数值）。
 
 > 设计边界与产品取舍详见 [docs/ADR/0002-product-positioning.md](docs/ADR/0002-product-positioning.md)。
 
@@ -66,21 +69,23 @@ flowchart LR
 
 ---
 
-## 场景预设与电子战演练
+## 独立仿真实验室、场景预设与电子战演练
 
-在顶栏 **「场景」** 按钮或菜单切换场景后，若当前尚未连接且处于模拟数据源，软件会自动拉起最匹配的模拟器与停靠控制台：
+切换到顶部 **「🧪 仿真与拓展工作台」** 后，所有数字孪生雷达体制与战术场景均在 Page 2 专属雷达上独立加载与运行（**不会跳回 Page 1 干扰硬件显控**）；启动及切入时保持静态待机，点击 **「▶ 开始仿真」** 或任一 **「一键典型仿真场景」** 卡片后开始推演：
 
 | 场景模式 | 自动协同配置 | 核心验证能力 |
 |---|---|---|
-| **日常经典雷达 (`none`)** | 隐藏专项停靠台与横幅，恢复经典显控布局 | 日常真机/演示监控、纯粹波形与航迹观察 |
-| **航海避碰演练 (`marine`)** | 2000m 量程 · 旋转扫描 · GO-CFAR · 海图 + AIS + 陆地掩膜 + 防区台 | 航道交叉 / 追越 / 对遇会遇，CPA/TCPA 碰撞预警 |
-| **车载 77G 交通 (`automotive`)** | 80m 量程 · 凝视前向视场 · OS-CFAR · Kalman 3D · 2σ 置信椭圆 | 多车道前车减速、邻道切入、高速相对速度跟踪 |
-| **低空无人机 3D (`drone`)** | 150m 量程 · `rhi_3d` 俯仰剖面 · IMM 3D 机动滤波 · `3/5` 严格起批 | 悬停/机动突防目标跟踪、距离-高度剖面监控、周界入侵 |
-| **多目标交叉 (`crossing`)** | GNN 匈牙利全局匹配 · Kalman 3D · 2σ 置信椭圆 | 密集目标交叉瞬间防 `tid` 跳号与航迹稳定性评估 |
-| **高速逼近告警 (`approach`)** | OS-CFAR · IMM 3D · 防区快速台 | 高速目标突防时的起批响应与告警去抖验证 |
-| **电子战对抗演练 (`EW`)** | 展开右侧「电子战与场景控制台」· 切换 6 种干扰样式与 ECCM | 噪波压制 / DRFM / RGPO / VGPO / 箔条云 / ISRJ + 火控前置角 |
+| **动态巡逻 (`patrol`)** | 标准扇区 / 360° 扫描 · 3D Kalman | 日常算法基线验证、Canvas `Shift+点击` 动态目标注入 |
+| **海面避碰 (`marine`)** | 2000m 量程 · Furuno/旋转扫描 · GO-CFAR · 海杂波背景 | 航道交叉 / 追越 / 对遇会遇，CPA/TCPA 碰撞预警 |
+| **车载 77G 交通 (`automotive`)** | 60m 量程 · TI AWR1843 / 凝视前向 · OS-CFAR · RD 多普勒 | 多车道前车减速、邻道切入、高速相对径向速度跟踪 |
+| **低空无人机 3D (`drone`)** | 120m 量程 · `rhi_3d` 俯仰剖面 · IMM 3D 机动滤波 · `3/5` 起批 | 悬停/机动突防目标跟踪、距离-高度剖面监控 |
+| **电子战对抗 (`ew`)** | 右侧电子战控制台 · 6 种干扰样式 + Burn-through / ECCM | 噪波压制 / DRFM / RGPO / VGPO / 箔条云 / ISRJ + 火控引导 |
+| **多站协同融合 (`multi`)** | 6×60° 多站交叉定位 + 异步外推 + 欺骗检测 | 多视角拼图、单站虚警/欺骗剔除与交叉融合 |
 
-> 连接**真实实体雷达**时，切换演练场景可叠加虚拟测试目标（含画布直接点击注入），但软件会自动保护真机物理量程 `range_spin`，避免预设强切破坏实测比例尺。
+### 物理传播引擎与外部在环（HIL）发包台
+
+- **真实物理建模（`core/sim_physics.py`）**：支持 `晴空理想` / `城市阴影+多径` / `暴雨强衰高噪` 一键预设，精细控制 **R⁻⁴ 传播衰减、Swerling 0~4 起伏、射线墙体遮挡阴影、二跳镜面多径鬼影、降雨强度 (`mm/h`) 与热噪虚警**，无需硬件即可评估恶劣气象与多径下的 CFAR / 跟踪性能。
+- **外部协议 HIL 发包台（`tools/hardware_sim.py`）**：在 Page 2「外部协议联调 / 拓展」页可启动真实 TCP/UDP 字节流发包服务端（TI mmWave TLV / HLK-LD2450 / LD19 / MCU 舵机 `AA55` / 移动载体 / Navico BR24 / ASTERIX CAT048 / ADS-B Beast / 双站 DRFM 欺骗流），并在线注入动态目标、静态杂波墙、CRC 错包与 2.5s 断流，真实考核 Page 1 解析、重同步与看门狗链路。
 
 ---
 
@@ -110,7 +115,7 @@ flowchart LR
 - **GitHub Release（推荐）**：前往 [Releases 最新版](https://github.com/sun2006-xin/lookout-radar/releases/latest) 下载 `Lookout-v2.0.0-win64.zip`，解压后双击 **`Lookout.exe`** 即可启动。
 - **仓库自带绿色版**：克隆仓库或下载源码 ZIP 后，直接运行仓库内的 **`dist/Lookout/Lookout.exe`**。
 
-首次打开默认选中 **数据源 → 模拟与演示 → 模拟器 · 合成雷达**，点击右上角蓝色 **「连接」** 按钮即可看到实时扫描与航迹；也可以直接点击工具栏 **「场景」** 体验 7 套行业/对抗场景。
+软件默认进入 **Page 1「📡 嵌入式雷达上位机」**（`实测模块` 待机状态）：接入串口/TCP/UDP/BLE 雷达并点击 **「连接」** 即可实时解析显示；若无硬件或需开展电子战/物理衰减仿真，切换至顶部 **「🧪 仿真与拓展工作台」** 后点击 **「▶ 开始仿真」** 或右侧一键场景即可体验。
 
 ### 方式二：从源码运行与自检
 
@@ -121,7 +126,7 @@ flowchart LR
 :: 2. 启动图形界面
 .venv\Scripts\python.exe main.py
 
-:: 3. 无窗口自检 / 全量本地验证（编译 + 70 组单元测试 + 自检 + 9 份夹具回归）
+:: 3. 无窗口自检 / 全量本地验证（编译 + 75 组单元测试 + 自检 + 9 份夹具回归）
 .venv\Scripts\python.exe main.py --selftest
 .venv\Scripts\python.exe tools\check.py
 ```
@@ -232,13 +237,13 @@ def setup(api):
 
 ### 自动化测试与 CI
 
-项目内置 **70 组不打桩（Zero-Mock）核心测试**，直接运行真实信号检测、跟踪、SQLite 持久化、离线任务对比、双 TCP 异步抗欺骗 SIL、全仓 AST 分层门禁与录制夹具回归：
+项目内置 **75 组不打桩（Zero-Mock）核心测试**，直接运行真实信号检测、跟踪、SQLite 持久化、离线任务对比、双 TCP 异步抗欺骗 SIL、全局滚轮防误触、全仓 AST 分层门禁与录制夹具回归：
 
 ```bat
-.venv\Scripts\python.exe tests\test_core.py   :: 70 组单元测试
-.venv\Scripts\python.exe tools\check.py       :: 编译 + 70 组单元测试 + 链路自检 + 9 份夹具回归
+.venv\Scripts\python.exe tests\test_core.py   :: 75 组单元测试
+.venv\Scripts\python.exe tools\check.py       :: 编译 + 75 组单元测试 + 链路自检 + 9 份夹具回归
 .venv\Scripts\python.exe tools\eval_sil.py    :: 9 协议全链路 TCP SIL + 双 TCP 异步欺骗闭环考核
-.venv\Scripts\python.exe tools\bench.py       :: 算法固定开销（3.33ms）与 2000 目标千点 UI 渲染基准
+.venv\Scripts\python.exe tools\bench.py       :: 算法固定开销与 2000 目标千点 UI 渲染基准
 ```
 
 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 **`Windows / Ubuntu / macOS` × Python `3.11 / 3.12`**（无头 `QT_QPA_PLATFORM=offscreen`）持续执行全量验证。
@@ -246,8 +251,8 @@ GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 **`W
 ### 已知边界与后续计划
 
 - [x] **软件生态与显控全线完善**：7 套 UI 主题、工程级 B 显 / dBFS A 显 / PPI 物理余晖与千点批量渲染（2000 目标 + 360×256 矩阵实测 PPI `13.35 ms` / BScope `11.81 ms`）、3D RHI 剖面
-- [x] **深水区跟踪与检测**：CA/GO/OS-CFAR、静态杂波背景图、陆地掩膜、防区 `auto_acquire` 单帧强起批、GNN 匈牙利匹配、3D Kalman/IMM、多站异步外推与外部双 TCP 交叉抗欺骗 SIL（误差 `0.240 m`、欺骗召回 `1.000`、精准率 `1.000`、误报 `0`）
-- [x] **跨行业标准协议与外部 SIL 闭环**：Navico BR24/4G Spoke（SIL 稳态 OSPA `0.328 m`）、ASTERIX CAT 048 全量 FRN（`0.858 m`）、ADS-B Beast 30005（`0.775 m`）、离线 `.mbtiles` 海图、AIS + NMEA 本船定位、ROS 2 `.mcap` 与一体化任务包录制
+- [x] **深水区跟踪与检测**：CA/GO/OS-CFAR、静态杂波背景图、陆地掩膜、防区 `auto_acquire` 单帧强起批、GNN 匈牙利匹配、3D Kalman/IMM、多站异步外推与外部双 TCP 交叉抗欺骗 SIL（误差 `0.285 m`、欺骗召回 `1.000`、精准率 `1.000`、误报 `0`）
+- [x] **跨行业标准协议与外部 SIL 闭环**：Navico BR24/4G Spoke（SIL 稳态 OSPA `0.326 m`）、ASTERIX CAT 048 全量 FRN（`0.903 m`）、ADS-B Beast 30005（`0.783 m`）、离线 `.mbtiles` 海图、AIS + NMEA 本船定位、ROS 2 `.mcap` 与一体化任务包录制
 - [ ] **阶段 A（`A1~A4`）实机现场联调**：目前 LD19/LD06、LD2450/LD2410、BLE 与多站组网均通过录制夹具、传输层加固与外部 SIL 回归，仍待对应实体硬件到位后执行现场实测标定
 - [ ] **阶段 B4 原始 ADC → FFT 处理链**：待接入 IWR6843 + DCA1000 等相参原始中频采样硬件后展开
 - **已知小边界**：联网 GIS 栅格瓦片在室外 `>= 30 m` 量程可见街道与岸线，IP 自动定位为城市级精度；`STC/FTC` 下行参数控制目前仅内置模拟器完整响应；AIS 聚焦位置报告（消息类型 1/2/3/18/19）。

@@ -5737,13 +5737,19 @@ def test_lab_workspace_widget() -> None:
     lab.openToolRequested.connect(tools_opened.append)
     lab.switchToHostRequested.connect(lambda: back_hits.append(True))
 
-    # 专属仿真雷达自带 PPI / A显 / 航迹与实时物理闭环，无需回跳 Page 1
+    # 专属仿真雷达默认保持待机，切入 Page 2 绝不自动开跑；需用户点击开始或场景按钮才启动
     lab.set_page_active(True)
+    app.processEvents()
+    assert lab._sim_timer.isActive() is False, "打开或切入仿真工作台时不应自动开跑"
+    assert lab.btn_sim_toggle.isChecked() is False
+    assert lab.sim_ppi._has_drawn_frame is False, "未启动仿真前应展示空态待机引导而非自动渲染"
+
+    lab.btn_sim_toggle.click()
     dl_sim = time.monotonic() + 1.5
     while time.monotonic() < dl_sim and not lab.sim_ppi._has_drawn_frame:
         app.processEvents()
         time.sleep(0.02)
-    assert lab.sim_ppi._has_drawn_frame is True, "仿真工作台启动应自带就绪的专属 PPI 雷达帧"
+    assert lab.sim_ppi._has_drawn_frame is True, "点击运行后专属 PPI 雷达应持续出帧"
     lab.apply_scenario("sim_furuno", "marine")
     assert lab._sim_caps.range_max >= 1500.0
     lab._apply_physics_preset(True, 3, 45.0, 0.35, True, True)
@@ -5829,10 +5835,11 @@ def test_two_page_host_and_lab_workflow() -> None:
         assert w.dock_near.isVisible() is False
         assert "实测硬件" in w.lbl_source_pill.text()
 
-        # 切换到 Page 2：全宽展示独立仿真雷达工作台，并显示场景(N)菜单
+        # 切入 Page 2 时状态不应自动开跑；待用户点击场景卡后才启动
         w.btn_page_lab.click()
         app.processEvents()
         assert w._current_page == 1
+        assert w.lab_workspace._sim_timer.isActive() is False, "切入 Page 2 默认应待机不自启"
         assert w._m_scene.menuAction().isVisible() is True, "切入仿真页时顶栏应显示场景(N)菜单"
         assert w.dock_scope.isVisible() is False and w.dock_link.isVisible() is False
         assert w.lab_workspace.isVisible() is True
@@ -5881,6 +5888,68 @@ def test_two_page_host_and_lab_workflow() -> None:
             s.setValue("driver", prev_drv)
 
     ok("Task 4: Page 1/Page 2 双页面切换与实验室-上位机真实硬件仿真实战闭环")
+
+
+def test_wheel_guard_and_scroll_forwarding() -> None:
+    """Task 5: 全局鼠标滚轮防误触保护与滚动面板透传测试。"""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5.QtCore import QPoint, QPointF, Qt
+    from PyQt5.QtGui import QWheelEvent
+    from PyQt5.QtWidgets import QApplication
+    from radarscope.ui.labworkspace import LabWorkspaceWidget
+    from radarscope.ui.winstyle import install_wheel_guard
+
+    app = _ensure_qt_app()
+    install_wheel_guard(app)
+    lab = LabWorkspaceWidget()
+    lab.resize(1100, 480)
+    lab.show()
+    lab.studio_tabs.setCurrentIndex(1)
+    app.processEvents()
+
+    def _wheel(target, dy: int, mod=Qt.NoModifier) -> None:
+        ev = QWheelEvent(
+            QPointF(10, 10),
+            QPointF(10, 10),
+            QPoint(0, 0),
+            QPoint(0, dy),
+            Qt.NoButton,
+            mod,
+            Qt.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(target, ev)
+
+    rng0 = lab.sp_sim_range.value()
+    rain0 = lab.sp_rain.value()
+    sc0 = lab.cb_scenario.currentIndex()
+    _wheel(lab.sp_sim_range, 120)
+    _wheel(lab.sp_rain, 120)
+    _wheel(lab.cb_scenario, -120)
+    app.processEvents()
+    assert abs(lab.sp_sim_range.value() - rng0) < 1e-6, "普通滚轮不应导致量程跳变"
+    assert abs(lab.sp_rain.value() - rain0) < 1e-6, "普通滚轮不应导致降雨强度跳变"
+    assert lab.cb_scenario.currentIndex() == sc0, "普通滚轮不应切换下拉场景"
+
+    # 若位于 QScrollArea 内，普通向下滚轮应透传给外层垂直滚动条
+    scroll_tab = lab.studio_tabs.widget(1)
+    vsb = scroll_tab.verticalScrollBar()
+    if vsb.maximum() > vsb.minimum():
+        v0 = vsb.value()
+        _wheel(lab.sp_rain, -120)
+        app.processEvents()
+        assert vsb.value() > v0, "在 SpinBox 上向下滚动应平滑滚动外层工作室面板"
+
+    # 按住 Ctrl + 滚轮仍支持用户显式微调数值
+    _wheel(lab.sp_sim_range, 120, Qt.ControlModifier)
+    app.processEvents()
+    assert lab.sp_sim_range.value() > rng0, "按住 Ctrl+滚轮应允许显式调节 SpinBox"
+
+    lab.shutdown()
+    lab.close()
+    app.processEvents()
+    ok("Task 5: 全局鼠标滚轮防误触保护与面板透传验证")
 
 
 def test_architecture_layer_ast_guard() -> None:
@@ -5969,6 +6038,7 @@ def main() -> int:
                test_host_watchdog_raw_capture_and_export,
                test_lab_workspace_widget,
                test_two_page_host_and_lab_workflow,
+               test_wheel_guard_and_scroll_forwarding,
                test_architecture_layer_ast_guard):
         fn()
     print(f"\n全部通过：{PASS} 组")

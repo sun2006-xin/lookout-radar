@@ -1111,6 +1111,8 @@ class MainWindow(ConnectionController, ExportController,
         if idx == 1:
             if self._current_page == 0:
                 self._host_dock_states = {dk: bool(dk.isVisible()) for dk in docks}
+                if hasattr(self, "status_left"):
+                    self._host_status_left = self.status_left.text()
             self._current_page = 1
             self._page_stack.setCurrentIndex(1)
             self.btn_page_lab.setChecked(True)
@@ -1121,12 +1123,21 @@ class MainWindow(ConnectionController, ExportController,
                 dk.hide()
             if hasattr(self, "lab_workspace"):
                 self.lab_workspace.set_page_active(True)
+                if hasattr(self, "status_left"):
+                    self.status_left.setText(
+                        f"🧪 专属仿真工作台 · {self.lab_workspace.cb_scenario.currentText()} · {self.lab_workspace.cb_twin.currentText()}（与 Page 1 硬件上位机完全隔离）"
+                    )
         else:
             self._current_page = 0
             if hasattr(self, "lab_workspace"):
                 self.lab_workspace.set_page_active(False)
             self._page_stack.setCurrentIndex(0)
             self.btn_page_host.setChecked(True)
+            if hasattr(self, "status_left"):
+                if getattr(self, "driver", None) is not None and getattr(self, "caps", None) is not None:
+                    self.status_left.setText(f"{self.caps.name} ｜ {self.caps.summary()} ｜ {self.caps.notes}")
+                elif getattr(self, "_host_status_left", None):
+                    self.status_left.setText(str(self._host_status_left))
             for tb in (getattr(self, "_tb_conn", None), getattr(self, "_tb_disp", None)):
                 if tb is not None:
                     tb.setVisible(True)
@@ -1156,6 +1167,8 @@ class MainWindow(ConnectionController, ExportController,
             twin_name = self.lab_workspace.cb_twin.currentText()
             sc_name = self.lab_workspace.cb_scenario.currentText()
             pill.setText(f"🧪 专属仿真工作台 · {sc_name} · {twin_name}")
+            if hasattr(self, "status_left"):
+                self.status_left.setText(f"🧪 专属仿真工作台 · {sc_name} · {twin_name}（与 Page 1 硬件上位机完全隔离）")
             return
         drv = getattr(self, "driver", None)
         hw_ep = str(getattr(self, "_hw_sim_endpoint", "") or "")
