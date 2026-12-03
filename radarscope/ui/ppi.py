@@ -16,7 +16,7 @@ from math import atan2, cos, degrees, exp, hypot, log, radians, sin, sqrt
 from typing import TYPE_CHECKING, Iterable
 
 import numpy as np
-from PyQt5.QtCore import QLineF, QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QLineF, QPointF, QRect, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import QMenu, QSizePolicy, QWidget
 
@@ -437,29 +437,48 @@ class PPIWidget(QWidget):
         self.update()
 
     def _draw_empty_hint(self, p: QPainter, cx: float, cy: float, R: float, pal: dict) -> None:
-        cw = min(max(240.0, R * 1.15), 360.0)
-        ch = 92.0
+        cw = min(max(280.0, R * 1.25), 420.0)
+        title_f = QFont("Microsoft YaHei UI", 10, QFont.Bold)
+        sub_f = QFont("Microsoft YaHei UI", 8)
+        p.save()
+        p.setFont(title_f)
+        title_h = float(p.fontMetrics().height() + 4)
+        sub_h = 0.0
+        if self._empty_hint_sub:
+            p.setFont(sub_f)
+            sub_bounds = p.fontMetrics().boundingRect(
+                QRect(0, 0, int(cw - 32), 240),
+                Qt.AlignHCenter | Qt.TextWordWrap,
+                self._empty_hint_sub,
+            )
+            sub_h = float(sub_bounds.height() + 4)
+        pad_y = 14.0
+        gap = 8.0 if sub_h > 0 else 0.0
+        ch = pad_y * 2.0 + title_h + gap + sub_h
         rect = QRectF(cx - cw * 0.5, cy - ch * 0.5, cw, ch)
         bg_c = QColor(*pal["bg"])
         light_bg = bg_c.lightness() > 140
-        card_fill = QColor(255, 255, 255, 218) if light_bg else QColor(15, 23, 42, 210)
+        card_fill = QColor(255, 255, 255, 224) if light_bg else QColor(15, 23, 42, 214)
         border_col = QColor(*pal["grid"])
-        p.save()
         p.setPen(QPen(border_col, 1.0))
         p.setBrush(card_fill)
         p.drawRoundedRect(rect, 10.0, 10.0)
-        title_f = QFont("Microsoft YaHei UI", 10, QFont.Bold)
-        sub_f = QFont("Microsoft YaHei UI", 8)
         p.setFont(title_f)
         p.setPen(QPen(QColor(*pal["text"])))
-        p.drawText(QRectF(rect.left() + 12, rect.top() + 12, rect.width() - 24, 24),
-                   Qt.AlignCenter, self._empty_hint_title)
+        p.drawText(
+            QRectF(rect.left() + 14, rect.top() + pad_y, rect.width() - 28, title_h),
+            Qt.AlignCenter,
+            self._empty_hint_title,
+        )
         if self._empty_hint_sub:
             p.setFont(sub_f)
             sub_col = QColor(*pal["dim"]) if "dim" in pal else QColor(*pal["text"])
             p.setPen(QPen(sub_col))
-            p.drawText(QRectF(rect.left() + 14, rect.top() + 38, rect.width() - 28, 44),
-                       Qt.AlignCenter | Qt.TextWordWrap, self._empty_hint_sub)
+            p.drawText(
+                QRectF(rect.left() + 16, rect.top() + pad_y + title_h + gap, rect.width() - 32, sub_h),
+                Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap,
+                self._empty_hint_sub,
+            )
         p.restore()
 
     # ------------------------------------------------------------------ #

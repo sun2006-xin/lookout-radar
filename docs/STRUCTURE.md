@@ -146,7 +146,7 @@
 | `statsdialog.py` | 统计分析：KPI / 活动量图 / 告警汇总 / 事件检索 | 少于 2 个时间桶要提示"数据太少"，别画成整块色块 |
 | `linkdialog.py` | 连接设置：串口枚举（识别 CH340/CP210x）、BLE 扫描、TCP/UDP、文件回放、Hex/ASCII 原始流窥视 | `测试连接` 走 **QTimer 20ms 非阻塞轮询**，按钮再点即停；`closeEvent` 收尾别把端口留后台 |
 | `linkconsole.py` | **链路与 MCU 协议控制台 Dock**：实时链路遥测（FPS/Rx/Good-Bad/Resyncs）、心跳断流看门狗、HEX/ASCII 原始字节流监视、在线 `.bin` 抓包、航迹 CSV 导出、当前帧 `meta` 语义树、TX 下行与 `SweepCalib`/`world_frame` | `LinkConsoleWidget`；严格与底层串口/解包隔离，通过信号与主窗口/控制器通信 |
-| `labworkspace.py` | **Page 2 仿真实验室与拓展中心**：外部多协议真实 Socket 发包台启动（支持 `--realistic` 物理衰落/Swerling/遮挡/多径在线调控与目标/杂波/CRC 故障脉冲注入）、内置数字孪生与未来管线拓展槽 | `LabWorkspaceWidget`；全宽响应式布局，一键接入 Page 1 上位机 |
+| `labworkspace.py` | **Page 2 仿真与拓展工作台**：独立数字孪生雷达显控工作站（专属 `PPIWidget` + `A显/航迹/B显/RD/RHI` + `ElectronicStation`/`Tracker` 闭环）、3-Tab 右侧控制台（场景与电子战 / 物理衰落与事件注入 / 外部 Socket 联调与拓展）及画布 `Shift+点击` 直接投放目标 | `LabWorkspaceWidget`；完全独立运行与调参，不跳回 Page 1；仅外部 Socket HIL 台显式按需接入 Page 1 |
 | `rulesdialog.py` | 告警规则编辑器 | 与 `alarm.py` 的序列化配套 |
 | `sensorsdialog.py` | 多站布站配置 → `sensors.json` | 朝向/视场写错会让融合整体偏 |
 | `calibrationwizard.py` | 标定向导：采集 → 计算 → 写入 | 对应 `core/calibration.py` |
