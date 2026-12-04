@@ -5,12 +5,9 @@ __pycache__/
 .venv/
 venv/
 
-# ---- 打包产物（仓库保留 dist/Lookout 便携可执行版，便于克隆即用）----
+# ---- 打包产物（不进源码仓库；便携压缩包统一由 GitHub Releases 发布）----
 build/
-dist/*
-!dist/Lookout/
-dist/Lookout/data/
-dist/Lookout/**/__pycache__/
+dist/
 dist_prev/
 *.spec
 !installer/Lookout.spec

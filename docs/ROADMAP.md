@@ -11,20 +11,20 @@
 | 项 | 值 |
 |---|---|
 | 产品名 | 瞭望 Lookout（Python 包名 `radarscope`，`version.py` `__version__ = "2.0.0"`） |
-| 源码规模 | 34 588 行（约 34 600 行） / 96 个 Python 文件 / 70 组单元测试 / 30 个已注册驱动 / 9 份 manifest 夹具（另含 `mcu_servo_backlash_sample.bin`） |
-| 主窗口结构 | `ui/mainwindow.py` + `ui/controllers.py` + `ui/scene_controller.py`（四控制器 + Dock 工作区 + `ui/linkconsole.py` 链路控制台） |
-| 打包方式 | `pyinstaller --noconfirm --clean installer/Lookout.spec`（生成 `dist/Lookout/Lookout.exe`） |
+| 源码规模 | 約 36 000 行 / 98 个 Python 文件 / 76 组单元测试 / 31 个已注册驱动 / 10 份 manifest 夹具（另含 `mcu_servo_backlash_sample.bin`） |
+| 主窗口结构 | `ui/mainwindow.py` + `ui/controllers.py` + `ui/scene_controller.py`（双工作台架构：Page 1 `linkconsole.py` 纯硬件上位机 + Page 2 `labworkspace.py` 独立物理仿真实验室） |
+| 打包方式 | `pyinstaller --noconfirm --clean installer/Lookout.spec`（本地生成 `dist/Lookout/Lookout.exe`；GitHub Releases 分发便携压缩包） |
 | 开源仓库 | https://github.com/sun2006-xin/lookout-radar （MIT） |
-| 默认视觉 | 7 套现代 UI 主题 × 8 套雷达色板 + 矢量微调控件 |
-| 已完成阶段 | v1.4 基座（A5、B1~B3、C1~C4、D1~D6、E1~E9、F1~F3、G0~G2、H1~H2、I1）+ v2.0 Stage 1~2 + Stage 3 软件扩展线 1~3（硬件实测 `A1~A4` + `B4` 待真机） |
+| 默认视觉 | 7 套现代 UI 主题 × 8 套雷达色板 + 全局防滚轮误触保护 + 矢量微调控件 |
+| 已完成阶段 | v1.4 基座 + v2.0 Stage 1~3 全软件扩展线 + 双工作台隔离重构 + **阶段 B4 相干 ADC→FFT 全软件线**（硬件真机验收 `A1~A4` + `B4 实板` 冻结待测） |
 
 **本地开发检查命令**（提交或发版前确保全部通过）：
 
 ```bat
-.venv\Scripts\python.exe tests\test_core.py     :: 70 组单元测试（含真实 TCP/UDP Socket、SIL 闭环与 AST 分层门禁）
-.venv\Scripts\python.exe tools\check.py         :: 字节码编译 + 70 组单元测试 + 无窗口链路自检 + 9 份夹具回归
-.venv\Scripts\python.exe tools\eval_sil.py      :: 全链路 TCP Socket SIL 闭环考核（输出 OSPA/GOSPA 与 ew_deception 表）
-.venv\Scripts\python.exe tools\bench.py         :: 算法固定开销与 2000 目标千点 UI 渲染基准
+.venv\Scripts\python.exe tests\test_core.py     :: 76 组单元测试（含真实 TCP/UDP Socket、SIL 闭环、B4 FFT 与 AST 分层门禁）
+.venv\Scripts\python.exe tools\check.py         :: 字节码编译 + 76 组单元测试 + 无窗口链路自检 + 10 份夹具回归
+.venv\Scripts\python.exe tools\eval_sil.py      :: 全链路 TCP Socket SIL 闭环考核（10 单站含 raw_adc + 双 TCP 异步欺骗）
+.venv\Scripts\python.exe tools\bench.py         :: 算法固定开销、相干 DSP FFT（2.14ms）与 2000 目标千点 UI 渲染基准
 .venv\Scripts\python.exe main.py --selftest     :: 打包前/后无界面自检（退出码 0）
 ```
 
@@ -32,7 +32,7 @@
 
 ## 1. 阶段 A —— 真机链路（**最高优先级，先做这个**）
 
-> 为什么排第一：v1.0 早期立项时 9 个驱动里有 **4 个从没接过真实硬件**；截至 v2.0.0 全仓已扩充至 **30 个已注册驱动 ID**，但 `ldlidar / ld2450 / ld2410 / ble` 及真实多站组网（`A1~A4`）仍尚未接入实体设备。
+> 为什么排第一：v1.0 早期立项时 9 个驱动里有 **4 个从没接过真实硬件**；截至 v2.0.0 全仓已扩充至 **31 个已注册驱动 ID**（含阶段 B4 `raw_adc`），但 `ldlidar / ld2450 / ld2410 / ble`、真实多站组网（`A1~A4`）及物理 DCA1000 采集板（`B4 实板`）仍尚未接入实体硬件。
 > 现在所有"可靠性"结论都建立在模拟器、SIL 端口闭环与录制夹具上，这是整个项目最大的未知数。
 > 继续加界面功能的边际收益远低于把真机跑通。
 

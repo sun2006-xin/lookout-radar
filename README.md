@@ -10,7 +10,7 @@
 [![License](https://img.shields.io/badge/License-MIT-16a34a.svg)](LICENSE)
 [![CI](https://github.com/sun2006-xin/lookout-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/sun2006-xin/lookout-radar/actions/workflows/ci.yml)
 
-支持 **30 个注册驱动 / 20 套实测硬件协议 · 24G/77G 毫米波 · 2D/3D 激光雷达 · 超声波 · NMEA/Navico 航海雷达 · ASTERIX/ADS-B · 零代码协议适配**。<br>
+支持 **31 个注册驱动 / 21 套实测硬件协议 · 24G/77G 毫米波 · 2D/3D 激光雷达 · 超声波 · NMEA/Navico 航海雷达 · ASTERIX/ADS-B · TI DCA1000 原始 ADC · 零代码协议适配**。<br>
 软件采用严格的 **「上位机归上位机，仿真归仿真」双工作台架构**：Page 1 专注真实嵌入式雷达串口/网口/BLE 高可靠接入、字节流窥视、`.bin` 抓包与标定；Page 2 自带独立数字孪生雷达显控与真实物理传播实验室（`R⁻⁴`、Swerling 0~4、射线遮挡、二跳多径、降雨衰减、电子战对抗与外部 Socket HIL 发包），互不干扰、不自动自跑。
 
 | Page 1 纯净硬件上位机（浅色） | Page 2 仿真与电子战演练（深色） | Page 2 阶段 B4 相干 ADC→FFT 实验室 |
@@ -113,7 +113,7 @@ flowchart LR
 ### 方式一：直接运行免安装版（Windows 推荐，无需安装 Python）
 
 - **GitHub Release（推荐）**：前往 [Releases 最新版](https://github.com/sun2006-xin/lookout-radar/releases/latest) 下载 `Lookout-v2.0.0-win64.zip`，解压后双击 **`Lookout.exe`** 即可启动。
-- **仓库自带绿色版**：克隆仓库或下载源码 ZIP 后，直接运行仓库内的 **`dist/Lookout/Lookout.exe`**。
+- **本地重新打包**：执行 `pyinstaller --noconfirm installer/Lookout.spec` 后，直接运行生成目录中的 **`dist/Lookout/Lookout.exe`**。
 
 软件默认进入 **Page 1「📡 嵌入式雷达上位机」**（`实测模块` 待机状态）：接入串口/TCP/UDP/BLE 雷达并点击 **「连接」** 即可实时解析显示；若无硬件或需开展电子战/物理衰减仿真，切换至顶部 **「🧪 仿真与拓展工作台」** 后点击 **「▶ 开始仿真」** 或右侧一键场景即可体验。
 

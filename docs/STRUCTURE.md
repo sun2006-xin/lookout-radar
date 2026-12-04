@@ -26,13 +26,13 @@
 
 | 目录 | 内容 |
 |---|---|
-| `radarscope/` | Python 包：`core/`（33 文件）、`drivers/`（16 文件，注册 30 个驱动 ID）、`ui/`（31 文件）、`paths.py`、`version.py`（`__version__` 与 Release 检查） |
+| `radarscope/` | Python 包：`core/`（34 文件）、`drivers/`（17 文件，注册 31 个驱动 ID）、`ui/`（31 文件）、`paths.py`、`version.py`（`__version__` 与 Release 检查） |
 | `assets/` | `logo.png`（512 透明底）、`app.ico`（7 尺寸）、`demo-v1.1.gif`（20 帧演示）；由 `tools/make_*.py` 生成 |
-| `dist/Lookout/` | 打包产物：`Lookout.exe` + `_internal/` + `plugins/`。可删，重打包生成 |
+| `dist/Lookout/` | 本地打包产物：`Lookout.exe` + `_internal/`（**不进 Git**，可删并随时重打包生成，Release 提供便携下载） |
 | `data/` | 运行时生成，**不进版本库**：见下表 |
 | `plugins/` | 用户插件目录，丢 `.py` 即生效 |
 | `tools/` | 开发/仿真/基准/检查工具（11 个 Python 脚本 + `web_viewer.html` + `requirements-dev.txt`，下面单列） |
-| `tests/` | `test_core.py`（70 组测试）+ `fixtures/`（`manifest.json` 登记 9 份回归夹具 + `mcu_servo_backlash_sample.bin` 与 `README.md`） |
+| `tests/` | `test_core.py`（76 组测试）+ `fixtures/`（`manifest.json` 登记 10 份回归夹具 + `mcu_servo_backlash_sample.bin` 与 `README.md`） |
 | `docs/` | 全部文档（下面单列） |
 | `installer/` | `radarscope.iss` 安装包脚本与 `Lookout.spec` 构建配置 |
 | `firmware/` | `hc_sr04_servo.ino`，HC-SR04 + 舵机扫描的 Arduino 示例 |
@@ -268,7 +268,7 @@
 | 路径 | 说明 |
 |---|---|
 | `build/` | PyInstaller 编译临时缓存，可随时删除 |
-| `dist/Lookout/` | Windows 便携可执行版（`Lookout.exe` + `_internal/` + `plugins/`），已随仓库提供以便克隆/下载即用，也可用 `installer/Lookout.spec` 重建 |
+| `dist/Lookout/` | Windows 便携可执行版（`Lookout.exe` + `_internal/`），**不进 Git**，由 GitHub Release 发布或本地 `installer/Lookout.spec` 重建 |
 | `data/` | 开发期运行时数据（SQLite、帧归档、`rules.json`、`custom_drivers.json`）；打包版位于 `%LOCALAPPDATA%\Lookout\data` |
 | `data/tiles/` | 地图瓦片磁盘缓存（上限 200 MB 自动清理） |
 | `__pycache__/` | Python 字节码缓存，可随时删除 |
