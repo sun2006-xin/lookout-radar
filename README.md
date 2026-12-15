@@ -10,12 +10,12 @@
 [![License](https://img.shields.io/badge/License-MIT-16a34a.svg)](LICENSE)
 [![CI](https://github.com/sun2006-xin/lookout-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/sun2006-xin/lookout-radar/actions/workflows/ci.yml)
 
-支持 **31 个注册驱动 / 21 套实测硬件协议 · 24G/77G 毫米波 · 2D/3D 激光雷达 · 超声波 · NMEA/Navico 航海雷达 · ASTERIX/ADS-B · TI DCA1000 原始 ADC · 零代码协议适配**。<br>
-软件采用严格的 **「上位机归上位机，仿真归仿真」双工作台架构**：Page 1 专注真实嵌入式雷达串口/网口/BLE 高可靠接入、字节流窥视、`.bin` 抓包与标定；Page 2 自带独立数字孪生雷达显控与真实物理传播实验室（`R⁻⁴`、Swerling 0~4、射线遮挡、二跳多径、降雨衰减、电子战对抗与外部 Socket HIL 发包），互不干扰、不自动自跑。
+支持 **24G/77G 毫米波雷达 · 2D/3D 激光雷达 · 超声波 · NMEA/Navico 航海雷达 · ASTERIX/ADS-B · TI DCA1000 原始 ADC · 零代码协议适配**。<br>
+软件采用**双工作台隔离架构**：「嵌入式雷达上位机」专注串口 / TCP / UDP / BLE 真实硬件接入、原始字节窥视、`.bin` 抓包与标定；「仿真与拓展工作台」自带独立数字孪生雷达显控、物理传播引擎（`R⁻⁴`、Swerling 起伏、射线遮挡、二跳多径、降雨衰减）、电子战对抗、相干 FMCW ADC→FFT 实验室与 Socket HIL 发包，互不干扰。
 
-| Page 1 纯净硬件上位机（浅色） | Page 2 仿真与电子战演练（深色） | Page 2 阶段 B4 相干 ADC→FFT 实验室 |
+| 嵌入式雷达上位机（浅色主题） | 仿真与电子战演练（深色战术） | 相干 FMCW ADC→FFT 实验室 |
 | :---: | :---: | :---: |
-| ![Page 1 纯净硬件上位机](docs/screenshot-v2-host.png) | ![Page 2 电子战与物理仿真](docs/screenshot-v2-sim.png) | ![Page 2 相干 ADC->FFT 实验室](docs/screenshot-v2-dsp.png) |
+| ![嵌入式雷达上位机](docs/screenshot-v2-host.png) | ![仿真与电子战演练](docs/screenshot-v2-sim.png) | ![相干 FMCW ADC->FFT 实验室](docs/screenshot-v2-dsp.png) |
 
 <br>
 
@@ -31,10 +31,10 @@
 
 1. **协议封装在驱动与编解码层**：串口、TCP、UDP、BLE 与 `.rad` 文件回放统一收敛在 `transport.py` + `codec.py`，所有硬件与仿真驱动只需输出统一数据契约（`Capabilities` + `RadarFrame` + `Target`）。
 2. **界面按设备能力自动裁剪**：界面不认识具体型号，只看设备能力声明——没有多普勒不显示 RD 图，没有俯仰角不占 RHI 高度空间，支持单点、扇区、全向、脉冲多普勒与多站融合形态自由切换。
-3. **双工作台完全独立隔离**：
-   - **Page 1 `📡 嵌入式雷达上位机`**：启动默认停留「实测模块」待机与空态接线引导，屏蔽内嵌模拟演示项与场景菜单；聚焦 `LinkConsoleWidget` 实时链路遥测（FPS / Rx / Good-Bad / Resyncs）、5s 断流看门狗、HEX/ASCII 原始字节流监视、在线 `.bin` 抓包、航迹 CSV 导出、TX 下行指令与 `SweepCalib` / 载体位姿标定。
-   - **Page 2 `🧪 仿真与拓展工作台`**：内置专属仿真雷达显控（独立 `PPI` + `A显/航迹/B显/RD/3D RHI`）与右侧三页签工作室（**场景与电子战** / **物理与事件注入** / **外部协议联调 / 拓展**），打开后默认待机不自跑，点击 **「▶ 开始仿真」** 或一键场景卡片即可直接在 Page 2 原地演练，支持在画布上 `Shift+左键` 直接投放运动目标。
-4. **工程级防误触操作**：全局鼠标滚轮防跳变保护，普通上下滑动只平滑滚动工作台面板，不会误改SpinBox数值或下拉驱动/场景选择（按住 `Ctrl + 滚轮` 才允许滚轮微调数值）。
+3. **双工作台独立隔离**：
+   - **`📡 嵌入式雷达上位机`**：启动即进入实测硬件待机与接线引导；集成链路实时遥测（FPS / RX 速率 / 好坏帧 / 重同步）、5 秒静默断流看门狗、HEX/ASCII 原始字节流监视、在线 `.bin` 抓包、航迹 CSV 导出、TX 下行指令及舵机回差/载体姿态标定。
+   - **`🧪 仿真与拓展工作台`**：内置独立仿真雷达显控（`PPI` + `A显/航迹/B显/RD/3D RHI`）与三页签控制台（**场景与电子战** / **物理与事件注入** / **外部协议联调与 FFT 实验室**），默认静态待机，点击 **「▶ 开始仿真」** 或场景卡片即可原地演练，支持画布 `Shift+左键` 投放目标。
+4. **防误触交互设计**：全局鼠标滚轮防跳变保护，普通上下滑动只平滑滚动工作台面板，不会误改数字框或下拉选项（按住 `Ctrl + 滚轮` 可细调数值）。
 
 > 设计边界与产品取舍详见 [docs/ADR/0002-product-positioning.md](docs/ADR/0002-product-positioning.md)。
 
